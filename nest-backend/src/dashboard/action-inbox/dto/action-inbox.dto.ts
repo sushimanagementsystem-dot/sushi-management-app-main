@@ -1,4 +1,4 @@
-import { IsArray, IsBoolean, IsIn, IsInt, IsISO8601, IsNumber, IsObject, IsOptional, IsPositive, IsString, Max, Min, MinLength } from "class-validator";
+import { IsArray, IsBoolean, IsIn, IsInt, IsISO8601, IsNumber, IsObject, IsOptional, IsPositive, IsString, Max, MaxLength, Min, MinLength } from "class-validator";
 
 export class BootstrapActionInboxDto {
     @IsOptional()
@@ -41,6 +41,19 @@ export class BootstrapActionInboxDto {
     @Min(1)
     @Max(200)
     pageSize?: number;
+
+    @IsOptional()
+    @IsIn(["general", "orders"])
+    view?: "general" | "orders";
+
+    @IsOptional()
+    @IsString()
+    @MaxLength(100)
+    search?: string;
+
+    @IsOptional()
+    @IsIn(["SENT", "FAILED", "NOT_SENT"])
+    emailStatus?: "SENT" | "FAILED" | "NOT_SENT";
 }
 
 export class OwnerActionIdDto {

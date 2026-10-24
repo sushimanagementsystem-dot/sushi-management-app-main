@@ -20,6 +20,31 @@ export type BootstrapActionInboxFilters = {
     createdTo?: string;
     page?: number;
     pageSize?: number;
+    /** "orders" = only purchasing order emails; "general" = everything else. Omitted = every category (the old behaviour). */
+    view?: InboxView;
+    /** Case-insensitive match on title or owner note — and, for order emails, the supplier name. */
+    search?: string;
+    /** Order emails only: SENT (emailed), FAILED (an email error, never sent) or NOT_SENT (neither). */
+    emailStatus?: OrderEmailStatus;
+};
+
+export type InboxView = "general" | "orders";
+export type OrderEmailStatus = "SENT" | "FAILED" | "NOT_SENT";
+
+/** The one category the Order Emails section is built from — every purchasing recommendation is emailed to the owner (PurchasingScanService). */
+export const ORDER_EMAIL_CATEGORY = "PURCHASING_RECOMMENDATION";
+
+/** The category condition that defines a view; undefined = no condition. */
+function viewCategoryWhere(view: InboxView | undefined): Prisma.OwnerActionWhereInput {
+    if (view === "orders") return { category: ORDER_EMAIL_CATEGORY };
+    if (view === "general") return { category: { not: ORDER_EMAIL_CATEGORY } };
+    return {};
+}
+
+const EMAIL_STATUS_WHERE: Record<OrderEmailStatus, Prisma.OwnerActionWhereInput> = {
+    SENT: { purchasing_batches: { some: { emailed_at: { not: null } } } },
+    FAILED: { purchasing_batches: { some: { emailed_at: null, email_error: { not: null } } } },
+    NOT_SENT: { purchasing_batches: { every: { emailed_at: null, email_error: null } } },
 };
 
 /**
@@ -58,10 +83,14 @@ export class ActionInboxService {
         const page = Math.max(1, Math.floor(filters.page ?? 1));
         const pageSize = Math.min(200, Math.max(1, Math.floor(filters.pageSize ?? 25)));
 
-        const where: Prisma.OwnerActionWhereInput = {};
+        const view = filters.view;
+        const viewWhere = viewCategoryWhere(view);
+        const where: Prisma.OwnerActionWhereInput = { ...viewWhere };
+        const and: Prisma.OwnerActionWhereInput[] = [];
         if (filters.status) where.status = filters.status;
         else if (!filters.includeClosed) where.status = { notIn: RESOLVED_STATUSES };
-        if (filters.category) where.category = filters.category;
+        // The Order Emails view is one category by definition, so a category filter only narrows the general view.
+        if (filters.category && view !== "orders") and.push({ category: filters.category });
         if (filters.priority) where.priority = filters.priority;
         if (filters.kioskId) where.kiosk_id = filters.kioskId;
         if (filters.createdFrom || filters.createdTo) {
@@ -70,24 +99,47 @@ export class ActionInboxService {
                 ...(filters.createdTo ? { lt: new Date(filters.createdTo) } : {}),
             };
         }
+        const search = filters.search?.trim();
+        if (search) {
+            const contains = { contains: search, mode: "insensitive" as const };
+            and.push({
+                OR: [
+                    { title: contains },
+                    { owner_note: contains },
+                    ...(view === "orders" ? [{ purchasing_batches: { some: { supplier: { name: contains } } } }] : []),
+                ],
+            });
+        }
+        if (view === "orders" && filters.emailStatus && EMAIL_STATUS_WHERE[filters.emailStatus]) and.push(EMAIL_STATUS_WHERE[filters.emailStatus]);
+        if (and.length) where.AND = and;
 
         // Urgent count is scoped to OPEN items only (never includes
         // resolved/closed ones, regardless of includeClosed) — it's meant
         // to answer "how many things need my attention right now," not a
-        // historical tally, so it can't reuse the byStatus/byCategory
-        // groupBys above (those are intentionally whole-table).
-        const [filteredRows, statusGroups, categoryGroups, urgentOpenCount, allKiosks, allUsers, allStockItems, stockCategories] = await Promise.all([
+        // historical tally. byStatus/urgentOpen ignore every filter except
+        // the view itself (they're the overview badges for the section the
+        // owner is in); byCategory stays whole-table.
+        const openWhere = { status: { notIn: RESOLVED_STATUSES } };
+        const [filteredRows, statusGroups, categoryGroups, urgentOpenCount, generalOpen, ordersOpen, allKiosks, allUsers, allStockItems, stockCategories] = await Promise.all([
             this.prisma.ownerAction.findMany({ where }),
-            this.prisma.ownerAction.groupBy({ by: ["status"], _count: { _all: true } }),
+            this.prisma.ownerAction.groupBy({ by: ["status"], where: viewWhere, _count: { _all: true } }),
             this.prisma.ownerAction.groupBy({ by: ["category"], _count: { _all: true } }),
-            this.prisma.ownerAction.count({ where: { priority: "URGENT", status: { notIn: RESOLVED_STATUSES } } }),
+            this.prisma.ownerAction.count({ where: { ...viewWhere, priority: "URGENT", ...openWhere } }),
+            this.prisma.ownerAction.count({ where: { ...viewCategoryWhere("general"), ...openWhere } }),
+            this.prisma.ownerAction.count({ where: { ...viewCategoryWhere("orders"), ...openWhere } }),
             this.tableCache.getAll<Kiosk>("kiosk"),
             this.tableCache.getAll<User>("user"),
             this.tableCache.getAll<StockItem>("stock_item"),
             this.enumOptions.getOptions("stock_category"),
         ]);
 
-        const counts = { byStatus: {} as Record<string, number>, byCategory: {} as Record<string, number>, urgentOpen: urgentOpenCount };
+        const counts = {
+            byStatus: {} as Record<string, number>,
+            byCategory: {} as Record<string, number>,
+            urgentOpen: urgentOpenCount,
+            /** Open items per section — the numbers on the General / Order Emails switch. */
+            openByView: { general: generalOpen, orders: ordersOpen },
+        };
         for (const g of statusGroups) counts.byStatus[g.status] = g._count._all;
         for (const g of categoryGroups) counts.byCategory[g.category] = g._count._all;
 
@@ -102,9 +154,14 @@ export class ActionInboxService {
         const totalRows = sorted.length;
         const pageRows = sorted.slice((page - 1) * pageSize, page * pageSize);
         const kioskNameById = new Map(allKiosks.map((k) => [k.kiosk_id, k.name]));
+        const orderEmailById = await this.orderEmailSummaries(pageRows.filter((r) => r.category === ORDER_EMAIL_CATEGORY).map((r) => r.owner_action_id));
 
         return {
-            rows: pageRows.map((r) => ({ ...r, kioskName: (r.kiosk_id && kioskNameById.get(r.kiosk_id)) || r.kiosk_id })),
+            rows: pageRows.map((r) => ({
+                ...r,
+                kioskName: (r.kiosk_id && kioskNameById.get(r.kiosk_id)) || r.kiosk_id,
+                ...(r.category === ORDER_EMAIL_CATEGORY ? { orderEmail: orderEmailById.get(r.owner_action_id) ?? null } : {}),
+            })),
             totalRows,
             page,
             pageSize,
@@ -126,6 +183,42 @@ export class ActionInboxService {
                 .map((s) => ({ id: s.stock_item_id, name: s.name, unit: s.count_unit }))
                 .sort((a, b) => a.name.localeCompare(b.name)),
         };
+    }
+
+    /**
+     * The email side of each purchasing card on the current page — who the order is for, whether the email went
+     * out (and to whom, or why not) and how many lines it holds — so the Order Emails list can show it without
+     * opening every card. One query for the page, not one per row.
+     */
+    private async orderEmailSummaries(ownerActionIds: string[]) {
+        const out = new Map<string, { supplierName: string; generatedAt: Date; emailedAt: Date | null; emailedTo: string | null; emailError: string | null; emailStatus: OrderEmailStatus; lineCount: number }>();
+        if (!ownerActionIds.length) return out;
+        const batches = await this.prisma.purchasingBatch.findMany({
+            where: { owner_action_id: { in: ownerActionIds } },
+            orderBy: { generated_at: "desc" },
+            select: {
+                owner_action_id: true,
+                generated_at: true,
+                emailed_at: true,
+                emailed_to: true,
+                email_error: true,
+                supplier: { select: { name: true } },
+                _count: { select: { purchasing_batch_lines: true } },
+            },
+        });
+        for (const b of batches) {
+            if (!b.owner_action_id || out.has(b.owner_action_id)) continue; // newest batch per action wins
+            out.set(b.owner_action_id, {
+                supplierName: b.supplier?.name ?? "",
+                generatedAt: b.generated_at,
+                emailedAt: b.emailed_at,
+                emailedTo: b.emailed_to,
+                emailError: b.email_error,
+                emailStatus: b.emailed_at ? "SENT" : b.email_error ? "FAILED" : "NOT_SENT",
+                lineCount: b._count.purchasing_batch_lines,
+            });
+        }
+        return out;
     }
 
     /**

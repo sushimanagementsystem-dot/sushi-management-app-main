@@ -301,8 +301,14 @@ export const HELP = {
         title: "Action Inbox",
         what: "Everything staff have sent that needs your decision: invoices, stock transfers, stocktakes, damage reports, help requests, audits and corrections.",
         how: "A card is created automatically when staff submit the form. OPEN becomes IN PROGRESS the first time you act on it, and RESOLVED when its review is complete. WAITING FOR OWNER, CLOSED and NOT PROCEEDING are set by you and are never changed automatically. A card still open past its due date is marked overdue.",
-        use: "Filter by status, category, priority or kiosk, then click a card to review it. 'Draft orders' sends you the supplier order emails now.",
+        use: "General holds everything except supplier orders, which have their own Order Emails section. Search or filter by status, category, priority or kiosk, then click a card to review it. 'Draft orders' sends you the supplier order emails now.",
         affects: ["Overview: Owner Actions", "Supplier orders (emailed to you)"],
+    },
+    "inbox.orderEmails": {
+        title: "Order emails",
+        what: "Every drafted supplier order that was emailed to you, one per supplier per kiosk, kept apart from the rest of the inbox.",
+        how: "Each card shows whether the email went out (and to whom), failed (with the reason) or was never sent, and how many items it orders. Search by supplier, kiosk or note, and filter by email status, date, status, priority or kiosk. Open a card to see the full order.",
+        affects: ["Purchasing recommendations", "Site Configuration: SMTP Connection"],
     },
     "inbox.INVOICE_REVIEW": {
         title: "Delivery Invoice review",

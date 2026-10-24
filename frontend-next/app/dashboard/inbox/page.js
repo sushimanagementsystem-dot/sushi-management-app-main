@@ -1,6 +1,6 @@
 "use client";
 
-import { startTransition, useEffect, useMemo, useState, ViewTransition } from "react";
+import { startTransition, useCallback, useEffect, useMemo, useState, ViewTransition } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
     FileText,
@@ -16,7 +16,14 @@ import {
     CalendarDays,
     ArrowRight,
     AlertTriangle,
+    Search,
+    Inbox,
+    Mail,
+    MailCheck,
+    MailX,
+    Package,
 } from "lucide-react";
+import PillButton from "@/components/dashboard/PillButton";
 import { apiCall, readFileForUpload } from "@/lib/api";
 import { useBootstrap } from "@/lib/queries";
 import PageTitle from "@/components/PageTitle";
@@ -67,6 +74,21 @@ const CATEGORY_META = {
 function categoryMeta(category) {
     return CATEGORY_META[category] || { label: humanize(category), Icon: CircleHelp, action: "Review this item" };
 }
+// The inbox is split into two sections: General (every other category) and Order Emails (the purchasing
+// recommendations PurchasingScanService drafts and emails to the owner — high-volume, one per supplier per kiosk,
+// and they were burying everything else). Same records, statuses and detail modal; the backend's `view` param
+// does the split (ActionInboxService.bootstrap).
+const ORDER_EMAIL_CATEGORY = "PURCHASING_RECOMMENDATION";
+const VIEWS = [
+    { key: "general", label: "General", Icon: Inbox },
+    { key: "orders", label: "Order Emails", Icon: Mail },
+];
+const GENERAL_CATEGORIES = INBOX_CATEGORIES.filter((c) => c !== ORDER_EMAIL_CATEGORY);
+const EMAIL_STATUSES = [
+    { key: "SENT", label: "Emailed" },
+    { key: "FAILED", label: "Email failed" },
+    { key: "NOT_SENT", label: "Not emailed" },
+];
 const INBOX_STATUSES = ["OPEN", "IN_PROGRESS", "WAITING_FOR_OWNER", "RESOLVED", "CLOSED", "NOT_PROCEEDING"];
 const INBOX_PRIORITIES = ["LOW", "NORMAL", "URGENT"];
 
@@ -139,16 +161,28 @@ function rangeToWindow(key) {
  * the current URL's query string — the source of truth for filter state on
  * mount, so a refresh (or a shared/bookmarked link) lands back where the
  * owner left it instead of resetting to "Any status" on page 1. */
+const EMPTY_FILTERS = { view: "general", status: "", category: "", priority: "", kiosk_id: "", includeClosed: false, range: "", search: "", emailStatus: "" };
+
 function filtersFromQuery() {
-    if (typeof window === "undefined") return { status: "", category: "", priority: "", kiosk_id: "", includeClosed: false, range: "" };
+    if (typeof window === "undefined") return EMPTY_FILTERS;
     const q = new URLSearchParams(window.location.search);
+    let view = q.get("view") === "orders" ? "orders" : "general";
+    let category = q.get("category") || "";
+    // An older bookmark filtered to Purchasing by category — that now lives in its own section.
+    if (category === ORDER_EMAIL_CATEGORY) {
+        view = "orders";
+        category = "";
+    }
     return {
+        view,
         range: DATE_RANGES.some((r) => r.key && r.key === q.get("range")) ? q.get("range") : "",
         status: q.get("status") || "",
-        category: q.get("category") || "",
+        category: view === "orders" ? "" : category,
         priority: q.get("priority") || "",
         kiosk_id: q.get("kiosk_id") || "",
         includeClosed: q.get("includeClosed") === "1",
+        search: q.get("q") || "",
+        emailStatus: view === "orders" && EMAIL_STATUSES.some((s) => s.key === q.get("email")) ? q.get("email") : "",
     };
 }
 
@@ -163,6 +197,9 @@ function pageFromQuery() {
  * the path (including an open card's /:id segment) untouched. */
 function writeFiltersToQuery(filters, page) {
     const q = new URLSearchParams();
+    if (filters.view === "orders") q.set("view", "orders");
+    if (filters.search) q.set("q", filters.search);
+    if (filters.emailStatus) q.set("email", filters.emailStatus);
     if (filters.status) q.set("status", filters.status);
     if (filters.category) q.set("category", filters.category);
     if (filters.priority) q.set("priority", filters.priority);
@@ -213,6 +250,9 @@ function InboxBody() {
     // a new React Query key to actually refetch.
     const bootstrapParams = useMemo(
         () => ({
+            view: filters.view,
+            search: filters.search.trim() || undefined,
+            emailStatus: filters.emailStatus || undefined,
             status: filters.status || undefined,
             category: filters.category || undefined,
             priority: filters.priority || undefined,
@@ -249,10 +289,11 @@ function InboxBody() {
         return m;
     }, [res]);
 
-    function changeFilters(updater) {
+    // Stable identity so the debounced SearchBox doesn't restart its timer on every render.
+    const changeFilters = useCallback((updater) => {
         setFilters(updater);
         setPage(1);
-    }
+    }, []);
 
     const totalRows = res?.ok ? res.totalRows ?? 0 : 0;
     const pageCount = Math.max(1, Math.ceil(totalRows / PAGE_SIZE));
@@ -288,6 +329,12 @@ function InboxBody() {
                     </>
                 }
             >
+                <SectionSwitch
+                    view={filters.view}
+                    openByView={res?.ok ? res.counts?.openByView : null}
+                    // Category and email-status only mean something inside one section, so switching clears them.
+                    onChange={(view) => changeFilters((f) => ({ ...f, view, category: "", emailStatus: "" }))}
+                />
                 <InboxFilters kiosks={res?.ok ? res.kiosks || [] : []} filters={filters} onChange={changeFilters} />
                 <CountsRow counts={res?.ok ? res.counts : null} />
             </PageHeader>
@@ -298,8 +345,20 @@ function InboxBody() {
             {error && <div className="text-danger-ink">{error}</div>}
 
             {!loading && res?.ok && (
-                <SectionCard title="Open actions" className="mb-0">
-                    <CardList rows={res.rows || []} onOpen={openCard} />
+                <SectionCard title={filters.view === "orders" ? "Order emails" : "Open actions"} help={filters.view === "orders" ? "inbox.orderEmails" : undefined} className="mb-0">
+                    <CardList
+                        rows={res.rows || []}
+                        onOpen={openCard}
+                        emptyText={
+                            filters.view !== "orders"
+                                ? filters.search
+                                    ? "Nothing matches that search."
+                                    : undefined
+                                : filters.search || filters.emailStatus
+                                  ? "No order emails match these filters."
+                                  : "No order emails here — use Draft orders to build them."
+                        }
+                    />
                     {totalRows > PAGE_SIZE && (
                         <div className="mt-3">
                             <Pager page={page} pageCount={pageCount} total={totalRows} pageSize={PAGE_SIZE} onChange={setPage} />
@@ -353,9 +412,52 @@ function DraftOrdersButton({ onDone }) {
     );
 }
 
+/** General | Order Emails — the shared PillButton switch, each with its open count. */
+function SectionSwitch({ view, openByView, onChange }) {
+    return (
+        <div aria-label="Inbox section" className="mb-3 flex flex-wrap items-center gap-1.5">
+            {VIEWS.map((v) => (
+                <PillButton key={v.key} active={view === v.key} onClick={() => view !== v.key && onChange(v.key)} icon={v.Icon}>
+                    {v.label}
+                    {openByView && (
+                        <span className={"rounded-full px-1.5 tabular-nums " + (view === v.key ? "bg-accent-ink/20" : "bg-line text-ink")}>{openByView[v.key] ?? 0}</span>
+                    )}
+                </PillButton>
+            ))}
+        </div>
+    );
+}
+
+/** Typing filters as you go, but only queries the server once the owner pauses — not on every keystroke. */
+function SearchBox({ value, placeholder, onChange }) {
+    const [text, setText] = useState(value);
+    useEffect(() => setText(value), [value]);
+    useEffect(() => {
+        if (text === value) return;
+        const t = setTimeout(() => onChange(text), 300);
+        return () => clearTimeout(t);
+    }, [text, value, onChange]);
+    return (
+        <div className="relative w-full max-w-[16rem] max-[720px]:max-w-full">
+            <Search size={13} strokeWidth={2.25} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted" />
+            <input
+                type="search"
+                aria-label={placeholder}
+                placeholder={placeholder}
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+                className="w-full py-1 pl-7 text-[0.72rem] max-[720px]:min-h-[2.75rem] max-[720px]:py-[0.7rem] max-[720px]:text-base"
+            />
+        </div>
+    );
+}
+
 function InboxFilters({ kiosks, filters, onChange }) {
+    const orders = filters.view === "orders";
+    const setSearch = useCallback((search) => onChange((f) => ({ ...f, search })), [onChange]);
     return (
         <div className="mb-3 flex flex-wrap items-center gap-1.5">
+            <SearchBox value={filters.search} placeholder={orders ? "Search supplier, kiosk or note…" : "Search title or note…"} onChange={setSearch} />
             <DashSelect value={filters.range} onChange={(e) => onChange((f) => ({ ...f, range: e.target.value }))}>
                 {DATE_RANGES.map((r) => (
                     <option key={r.key} value={r.key}>
@@ -371,17 +473,28 @@ function InboxFilters({ kiosks, filters, onChange }) {
                     </option>
                 ))}
             </DashSelect>
-            <DashSelect value={filters.category} onChange={(e) => onChange((f) => ({ ...f, category: e.target.value }))}>
-                <option value="">Any category</option>
-                {INBOX_CATEGORIES.map((c) => {
-                    const meta = categoryMeta(c);
-                    return (
-                        <option key={c} value={c}>
-                            {meta.filterLabel || meta.label}
+            {orders ? (
+                <DashSelect value={filters.emailStatus} onChange={(e) => onChange((f) => ({ ...f, emailStatus: e.target.value }))}>
+                    <option value="">Any email status</option>
+                    {EMAIL_STATUSES.map((s) => (
+                        <option key={s.key} value={s.key}>
+                            {s.label}
                         </option>
-                    );
-                })}
-            </DashSelect>
+                    ))}
+                </DashSelect>
+            ) : (
+                <DashSelect value={filters.category} onChange={(e) => onChange((f) => ({ ...f, category: e.target.value }))}>
+                    <option value="">Any category</option>
+                    {GENERAL_CATEGORIES.map((c) => {
+                        const meta = categoryMeta(c);
+                        return (
+                            <option key={c} value={c}>
+                                {meta.filterLabel || meta.label}
+                            </option>
+                        );
+                    })}
+                </DashSelect>
+            )}
             <DashSelect value={filters.priority} onChange={(e) => onChange((f) => ({ ...f, priority: e.target.value }))}>
                 <option value="">Any priority</option>
                 {INBOX_PRIORITIES.map((p) => (
@@ -501,8 +614,8 @@ function OverdueBadge() {
  * exact set the redesign asked for, ordered by what an owner needs first
  * rather than by which fields happened to exist on the row.
  */
-function CardList({ rows, onOpen }) {
-    if (!rows.length) return <p className="py-6 text-center text-[0.9rem] text-muted">Nothing here — you&apos;re all caught up.</p>;
+function CardList({ rows, onOpen, emptyText }) {
+    if (!rows.length) return <p className="py-6 text-center text-[0.9rem] text-muted">{emptyText || "Nothing here — you’re all caught up."}</p>;
     return (
         <div className="flex flex-col gap-2.5">
             {rows.map((r) => {
@@ -539,6 +652,8 @@ function CardList({ rows, onOpen }) {
                             {meta.action}
                         </div>
 
+                        {r.orderEmail && <OrderEmailLine email={r.orderEmail} />}
+
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-line pt-2 text-[0.78rem] text-muted">
                             <span className="flex items-center gap-1">
                                 <Store size={12} strokeWidth={2} className="flex-shrink-0" />
@@ -555,6 +670,44 @@ function CardList({ rows, onOpen }) {
             })}
         </div>
     );
+}
+
+const EMAIL_BADGE = {
+    SENT: { label: "Emailed", Icon: MailCheck, className: "bg-success-bg text-success-ink" },
+    FAILED: { label: "Email failed", Icon: MailX, className: "bg-danger-bg text-danger-ink" },
+    NOT_SENT: { label: "Not emailed", Icon: Mail, className: "bg-line text-muted" },
+};
+
+/** An order email's delivery facts on its card: did it go out (when, to whom — or why not), and how big the order is. */
+function OrderEmailLine({ email }) {
+    const badge = EMAIL_BADGE[email.emailStatus] || EMAIL_BADGE.NOT_SENT;
+    const BadgeIcon = badge.Icon;
+    const detail =
+        email.emailStatus === "SENT"
+            ? `${formatDateTime(email.emailedAt)}${email.emailedTo ? " · " + email.emailedTo : ""}`
+            : email.emailStatus === "FAILED"
+              ? email.emailError
+              : "";
+    return (
+        <div className="mb-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[0.78rem]">
+            <span className={"inline-flex items-center gap-1 rounded-full px-[0.55rem] py-[0.1rem] text-[0.72rem] font-semibold " + badge.className}>
+                <BadgeIcon size={12} strokeWidth={2.25} />
+                {badge.label}
+            </span>
+            <span className="flex items-center gap-1 text-muted">
+                <Package size={12} strokeWidth={2} className="flex-shrink-0" />
+                {email.lineCount} item{email.lineCount === 1 ? "" : "s"}
+            </span>
+            {detail && <span className={"min-w-0 break-words " + (email.emailStatus === "FAILED" ? "text-danger-ink" : "text-muted")}>{detail}</span>}
+        </div>
+    );
+}
+
+function formatDateTime(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    return d.toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 }
 
 function Pager({ page, pageCount, total, pageSize, onChange }) {
