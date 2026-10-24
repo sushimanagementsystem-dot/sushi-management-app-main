@@ -239,7 +239,35 @@ function CogsCell({ row }) {
                     {row.cogsUncostedCount} item{row.cogsUncostedCount === 1 ? "" : "s"} uncosted
                 </div>
             )}
+            <CogsWarnings warnings={row.cogsWarnings || []} />
         </td>
+    );
+}
+
+const COGS_WARNING_LABEL = {
+    DECIMAL_SLIP: "decimal slip?",
+    UNEXPLAINED_INCREASE: "went up, no delivery",
+    NOT_COUNTED: "not counted at close",
+};
+
+/** Stocktake counts that look wrong (see cogs-calc.ts) — biggest € effect first. A native <details> so it opens by tap on mobile too. */
+function CogsWarnings({ warnings }) {
+    if (!warnings.length) return null;
+    const shown = warnings.slice(0, 5);
+    return (
+        <details className="mt-0.5 max-w-[16rem] text-[0.68rem] font-normal">
+            <summary className="cursor-pointer font-semibold text-warn-ink">
+                {warnings.length} count{warnings.length === 1 ? "" : "s"} to check
+            </summary>
+            <ul className="mt-1 space-y-0.5 whitespace-normal text-muted">
+                {shown.map((w) => (
+                    <li key={w.stockItemId + w.reason}>
+                        <span className="text-ink">{w.stockItemName}</span> {w.openingQty} → {w.closingQty ?? "—"} ({COGS_WARNING_LABEL[w.reason]}, {moneyStr(w.valueImpact)})
+                    </li>
+                ))}
+                {warnings.length > shown.length && <li>+{warnings.length - shown.length} more</li>}
+            </ul>
+        </details>
     );
 }
 

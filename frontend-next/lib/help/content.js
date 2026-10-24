@@ -186,7 +186,7 @@ export const HELP = {
     "profit.cogs": {
         title: "COGS",
         what: "Cost of goods: the value of stock actually used since the kiosk's last confirmed Weekly Stocktake.",
-        how: "Opening stocktake value + approved deliveries in between - closing stocktake value, where 'closing' is the most recent confirmed stocktake that falls in this week. Each item is valued at its Current Unit Cost (Data Tables > Stock Item) - an item with no cost set counts as €0 and is flagged below the figure so it's easy to find and price. Already includes waste, damage and staff food (all three leave the shelf between the two counts) - those columns are shown for visibility only, not added again.",
+        how: "Opening stocktake value + approved deliveries in between (less credit notes; a delivery uploaded twice counts once) - closing stocktake value. Items are valued at their Current Unit Cost; one with no cost counts as €0 and is flagged. Counts that look wrong (a misplaced decimal, stock up with no delivery, an item missing at close) are listed under 'counts to check' - fix those stocktakes first. Already includes waste, damage and staff food - those columns are a breakdown only.",
         note: "Blank until the kiosk has two confirmed stocktakes to compare - the first one just sets the starting point.",
         affects: ["Weekly Stocktake", "Data Tables > Stock Item: Current Unit Cost", "Action Inbox: confirmed invoices (the purchases half of the figure)"],
     },

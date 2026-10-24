@@ -4,6 +4,7 @@ import { TableCacheService } from "../../reference-data/table-cache.service.js";
 import { addDays, startOfTodayUtc, startOfWeekUtc, toDateStr } from "../../common/date.util.js";
 import { movementCost, productCostMap } from "../../common/movement-cost.util.js";
 import { profitFigures } from "./profit-calc.js";
+import { computeCogsByWeek, type CogsDelivery, type CogsResult, type CogsStocktake, type CogsWarning } from "./cogs-calc.js";
 import { parseLabourReport } from "./labour-report.js";
 import type { Kiosk, Product, StockItem } from "@prisma/client";
 import { BadRequestException } from "@nestjs/common";
@@ -11,7 +12,7 @@ import { BadRequestException } from "@nestjs/common";
 const COST_MOVEMENT_TYPES = ["EXPIRED_WASTE", "DAMAGE", "STAFF_FOOD"] as const;
 
 type WeekCosts = { wasteCost: number; damageCost: number; staffFoodCost: number };
-type CogsResult = { cogs: number | null; openingDate: string | null; closingDate: string | null; uncostedCount: number };
+type CogsRow = Omit<CogsResult, "warnings"> & { warnings: (CogsWarning & { stockItemName: string })[] };
 
 /**
  * Profit tab — net profit per kiosk, per week. The original spec (§22,
@@ -118,7 +119,7 @@ export class ProfitService {
                 const weekEndStr = toDateStr(addDays(weekStart, 6));
                 const kioskRows = kioskIds.map((kId) => {
                     const costs = costsByKioskWeek.get(kId)?.get(weekStartStr) ?? emptyWeek();
-                    const cogsResult = cogsByKioskWeek.get(kId)?.get(weekStartStr) ?? { cogs: null, openingDate: null, closingDate: null, uncostedCount: 0 };
+                    const cogsResult = cogsByKioskWeek.get(kId)?.get(weekStartStr);
                     const sales = salesByKioskWeek.get(kId)?.get(weekStartStr) ?? null;
                     const typed = typedCostsByKioskWeek.get(`${kId}|${weekStartStr}`);
                     const labour = labourByKioskWeek.get(`${kId}|${weekStartStr}`);
@@ -127,7 +128,7 @@ export class ProfitService {
                     const labourCost = num(labour?.labour_cost);
                     const { totalCosts, royalty, totalLabour, grossProfit, ebitda } = profitFigures({
                         sales: sales ? sales.amount : null,
-                        cogs: cogsResult.cogs,
+                        cogs: cogsResult?.cogs ?? null,
                         fixedCosts,
                         miscCosts,
                         labourCost,
@@ -137,10 +138,12 @@ export class ProfitService {
                         kioskName: nameById.get(kId) || kId,
                         salesAmount: sales ? sales.amount : null,
                         salesNote: sales ? sales.note : null,
-                        cogs: cogsResult.cogs,
-                        cogsOpeningDate: cogsResult.openingDate,
-                        cogsClosingDate: cogsResult.closingDate,
-                        cogsUncostedCount: cogsResult.uncostedCount,
+                        cogs: cogsResult?.cogs ?? null,
+                        cogsOpeningDate: cogsResult?.openingDate ?? null,
+                        cogsClosingDate: cogsResult?.closingDate ?? null,
+                        cogsUncostedCount: cogsResult?.uncostedCount ?? 0,
+                        cogsPurchases: cogsResult?.purchases ?? null,
+                        cogsWarnings: cogsResult?.warnings ?? [],
                         wasteCost: costs.wasteCost,
                         damageCost: costs.damageCost,
                         staffFoodCost: costs.staffFoodCost,
@@ -178,59 +181,53 @@ export class ProfitService {
      * how Evan actually runs it (a Sunday evening or Monday morning count).
      * A kiosk-week with no closing stocktake in it is simply absent from
      * the returned map — the caller treats that as "nothing to show yet."
+     * The arithmetic (credit notes, duplicate uploads, several closings in
+     * one week, suspect-count warnings) lives in cogs-calc.ts.
      */
-    private async computeStocktakeCogs(kioskIds: string[], upTo: Date): Promise<Map<string, Map<string, CogsResult>>> {
+    private async computeStocktakeCogs(kioskIds: string[], upTo: Date): Promise<Map<string, Map<string, CogsRow>>> {
         const dayAfterUpTo = addDays(upTo, 1);
-        const [headers, invoiceLines, stockItems] = await Promise.all([
+        const [headers, deliveryHeaders, stockItems] = await Promise.all([
             this.prisma.stocktakeHeader.findMany({
                 where: { kiosk_id: { in: kioskIds }, reconciliation_status: "CONFIRMED", stocktake_date: { lt: dayAfterUpTo } },
                 orderBy: { stocktake_date: "asc" },
                 include: { stocktake_lines: { select: { stock_item_id: true, counted_qty: true } } },
             }),
-            this.prisma.invoiceLine.findMany({
-                where: { status: "APPROVED", delivery_header: { kiosk_id: { in: kioskIds }, delivery_date: { lt: dayAfterUpTo } } },
-                select: { line_total: true, delivery_header: { select: { kiosk_id: true, delivery_date: true } } },
+            this.prisma.deliveryHeader.findMany({
+                where: { kiosk_id: { in: kioskIds }, delivery_date: { lt: dayAfterUpTo }, invoice_lines: { some: { status: "APPROVED" } } },
+                select: {
+                    delivery_header_id: true,
+                    kiosk_id: true,
+                    supplier_id: true,
+                    document_type: true,
+                    delivery_date: true,
+                    invoice_lines: { where: { status: "APPROVED" }, select: { stock_item_id: true, qty: true, line_total: true } },
+                },
             }),
             this.tableCache.getAll<StockItem>("stock_item"),
         ]);
         const unitCostById = new Map(stockItems.map((s) => [s.stock_item_id, s.current_unit_cost === null ? null : Number(s.current_unit_cost)]));
+        const itemNameById = new Map(stockItems.map((s) => [s.stock_item_id, s.name]));
 
-        const headersByKiosk = new Map<string, typeof headers>();
-        for (const h of headers) (headersByKiosk.get(h.kiosk_id) ?? headersByKiosk.set(h.kiosk_id, []).get(h.kiosk_id)!).push(h);
+        const stocktakesByKiosk = new Map<string, CogsStocktake[]>();
+        for (const h of headers) {
+            (stocktakesByKiosk.get(h.kiosk_id) ?? stocktakesByKiosk.set(h.kiosk_id, []).get(h.kiosk_id)!).push({ date: h.stocktake_date, lines: h.stocktake_lines });
+        }
+        const deliveriesByKiosk = new Map<string, CogsDelivery[]>();
+        for (const d of deliveryHeaders) {
+            (deliveriesByKiosk.get(d.kiosk_id) ?? deliveriesByKiosk.set(d.kiosk_id, []).get(d.kiosk_id)!).push({
+                deliveryHeaderId: d.delivery_header_id,
+                supplierId: d.supplier_id,
+                documentType: d.document_type,
+                date: d.delivery_date,
+                lines: d.invoice_lines,
+            });
+        }
 
-        const valuation = (lines: { stock_item_id: string; counted_qty: unknown }[]): { value: number; uncosted: Set<string> } => {
-            let value = 0;
-            const uncosted = new Set<string>();
-            for (const l of lines) {
-                const cost = unitCostById.get(l.stock_item_id);
-                if (cost === null || cost === undefined) {
-                    uncosted.add(l.stock_item_id);
-                    continue;
-                }
-                value += Number(l.counted_qty) * cost;
-            }
-            return { value, uncosted };
-        };
-
-        const result = new Map<string, Map<string, CogsResult>>();
-        for (const [kioskId, kioskHeaders] of headersByKiosk) {
-            const byWeek = new Map<string, CogsResult>();
-            for (let i = 1; i < kioskHeaders.length; i++) {
-                const opening = kioskHeaders[i - 1]!;
-                const closing = kioskHeaders[i]!;
-                const openingVal = valuation(opening.stocktake_lines);
-                const closingVal = valuation(closing.stocktake_lines);
-                const purchases = invoiceLines
-                    .filter((l) => l.delivery_header.kiosk_id === kioskId && l.delivery_header.delivery_date > opening.stocktake_date && l.delivery_header.delivery_date <= closing.stocktake_date)
-                    .reduce((sum, l) => sum + (l.line_total === null ? 0 : Number(l.line_total)), 0);
-                const uncostedCount = new Set([...openingVal.uncosted, ...closingVal.uncosted]).size;
-                const weekStr = toDateStr(startOfWeekUtc(closing.stocktake_date));
-                byWeek.set(weekStr, {
-                    cogs: Math.round((openingVal.value + purchases - closingVal.value) * 100) / 100,
-                    openingDate: toDateStr(opening.stocktake_date),
-                    closingDate: toDateStr(closing.stocktake_date),
-                    uncostedCount,
-                });
+        const result = new Map<string, Map<string, CogsRow>>();
+        for (const [kioskId, stocktakes] of stocktakesByKiosk) {
+            const byWeek = new Map<string, CogsRow>();
+            for (const [week, r] of computeCogsByWeek(stocktakes, deliveriesByKiosk.get(kioskId) ?? [], unitCostById)) {
+                byWeek.set(week, { ...r, warnings: r.warnings.map((w) => ({ ...w, stockItemName: itemNameById.get(w.stockItemId) ?? w.stockItemId })) });
             }
             result.set(kioskId, byWeek);
         }
