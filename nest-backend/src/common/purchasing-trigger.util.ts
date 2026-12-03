@@ -48,7 +48,9 @@ export function computeItemTrigger(stockItemIds: string[], parRow: StockItemPar 
     if (currentStock > triggerPoint) return { triggered: false, currentStock, shortfall: 0, flag: null };
 
     const refillLevel = (targetPar !== null ? targetPar : triggerPoint) + safetyStock;
-    return { triggered: true, currentStock, shortfall: Math.max(0, refillLevel - currentStock), flag: null };
+    // A negative ledger balance means "none on the shelf", not extra to buy back; a refill level of 0 never orders.
+    const shortfall = refillLevel > 0 ? Math.max(0, refillLevel - Math.max(0, currentStock)) : 0;
+    return { triggered: true, currentStock, shortfall, flag: null };
 }
 
 /** 20.5: whole packs, then rounded up again to the supplier's order multiple (default 1 = no extra rounding). */

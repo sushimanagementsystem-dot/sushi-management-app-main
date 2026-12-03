@@ -78,8 +78,9 @@ export class MailerService {
         }
         await this.transporter.sendMail({
             from: `"${this.config.fromName}" <${this.config.fromEmail}>`,
-            to: message.to,
-            cc: message.cc,
+            // MAIL_TEST_RECIPIENT (local testing): every email goes only to that address, with no cc.
+            to: process.env.MAIL_TEST_RECIPIENT || message.to,
+            cc: process.env.MAIL_TEST_RECIPIENT ? undefined : message.cc,
             subject: message.subject,
             html: message.html,
             attachments: message.attachments,
@@ -94,7 +95,7 @@ export class MailerService {
         const transporter = buildTransporter(config);
         await transporter.sendMail({
             from: `"${config.fromName}" <${config.fromEmail}>`,
-            to,
+            to: process.env.MAIL_TEST_RECIPIENT || to,
             subject: "Test email — SMTP connection check",
             html: "<p>This is a test email confirming your SMTP settings are working.</p>",
         });

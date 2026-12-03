@@ -7,7 +7,7 @@ const day = (s: string) => new Date(`${s}T00:00:00Z`);
 const KIOSK_NAMES: Record<string, string> = { K01: "Limerick", K02: "Oranmore" };
 
 /** A tiny in-memory database, just the tables the scan touches. */
-function build(opts: { mailFails?: boolean; pendingStocktakes?: number; twoKiosks?: boolean } = {}) {
+function build(opts: { mailFails?: boolean; pendingStocktakes?: number; twoKiosks?: boolean; nothingToTopUp?: boolean; earlierOrder?: { emailed: boolean }; castlebay?: boolean } = {}) {
     const stockItems = [
         { stock_item_id: "S1", name: "KARAAGE", count_unit: "kg", active: true, stock_category_id: "SC04" },
         { stock_item_id: "S2", name: "CLING FILM", count_unit: "roll", active: true, stock_category_id: "SC05" },
@@ -18,6 +18,8 @@ function build(opts: { mailFails?: boolean; pendingStocktakes?: number; twoKiosk
     const par = (id: string, kiosk_id = "K01") => ({ stock_item_id: id, kiosk_id, target_par: 10, minimum_stock: null, safety_stock: null });
     const parRows = ["S1", "S2", "S3", "S4", "FW1"].map((id) => par(id));
     if (opts.twoKiosks) parRows.push(par("S1", "K02")); // the same Tazaki item also triggers at a second kiosk
+    // Cling film: par 0 and none in stock, so it sits at its trigger point with nothing to order.
+    if (opts.nothingToTopUp) parRows[1]!.target_par = 0;
     const suppliers = [
         { supplier_id: "SUP_T", name: "Tazaki", contact_email: "sales@tazaki.test", order_output_method: "ORDER_SHEET", order_sheet_template: null, active: true },
         { supplier_id: "SUP_V", name: "VSD", contact_email: null, order_output_method: "EMAIL_ORDER", order_sheet_template: null, active: true },
@@ -31,8 +33,18 @@ function build(opts: { mailFails?: boolean; pendingStocktakes?: number; twoKiosk
         { supplier_item_map_id: "M5", supplier_id: "SUP_T", stock_item_id: "FW1", supplier_code: "X", supplier_description: "waste item", case_unit: "", selling_unit: "", current_price: null, case_multiple: 1, order_multiple: null, active: true },
     ];
     const mv = (stock_item_id: string, qty: number, kiosk_id = "K01") => ({ stock_item_id, kiosk_id, movement_type: "DELIVERY_IN", direction: "IN", qty, movement_date: day("2026-09-20") });
-    const movements = [mv("S1", 2), mv("S2", 1), mv("S3", 0.5), mv("FW1", 1)];
+    const movements = [mv("S1", 2), mv("S2", opts.nothingToTopUp ? 0 : 1), mv("S3", 0.5), mv("FW1", 1)];
     if (opts.twoKiosks) movements.push(mv("S1", 3, "K02"));
+
+    if (opts.castlebay) {
+        // VSD becomes Castlebay, with a second packaging item that has plenty of stock.
+        Object.assign(suppliers[1]!, { name: "Castlebay", order_sheet_template: "CASTLEBAY" });
+        stockItems.push({ stock_item_id: "S5", name: "LIDS", count_unit: "box", active: true, stock_category_id: "SC05" });
+        parRows.push({ ...par("S5"), minimum_stock: 2 as never });
+        maps.push({ ...maps[1]!, supplier_item_map_id: "M6", stock_item_id: "S5" });
+        movements.push(mv("S5", 9));
+        parRows[1]!.target_par = 3; // S2 has 1 of 3: needs 2 cases
+    }
 
     const kiosks = opts.twoKiosks ? [{ kiosk_id: "K01", active: true }, { kiosk_id: "K02", active: true }] : [{ kiosk_id: "K01", active: true }];
 
@@ -58,6 +70,8 @@ function build(opts: { mailFails?: boolean; pendingStocktakes?: number; twoKiosk
         },
         purchasingBatchLine: { createMany: async ({ data }: { data: Record<string, unknown>[] }) => void lines.push(...data) },
     };
+    const countPending = vi.fn(async (_args?: unknown) => opts.pendingStocktakes ?? 0);
+    const closeOld = vi.fn(async () => ({}));
     const prisma = {
         kiosk: { findMany: async () => kiosks.map((k) => ({ ...k, name: KIOSK_NAMES[k.kiosk_id], supplier_store_name: null })) },
         stockItem: {
@@ -76,10 +90,10 @@ function build(opts: { mailFails?: boolean; pendingStocktakes?: number; twoKiosk
         supplier: { findMany: async () => suppliers },
         stockMovement: { findMany: async () => movements },
         stocktakeLine: { findMany: async () => [{ stock_item_id: "S4", stocktake_header: { kiosk_id: "K01", stocktake_date: day("2026-09-21") } }] },
-        stocktakeHeader: { count: async () => opts.pendingStocktakes ?? 0 },
-        ownerAction: { findMany: async () => [] },
+        stocktakeHeader: { count: countPending },
+        ownerAction: { findMany: async () => (opts.earlierOrder ? [{ owner_action_id: "OLD", kiosk_id: "K01" }] : []), updateMany: closeOld },
         purchasingBatch: {
-            findMany: async () => [],
+            findMany: async () => (opts.earlierOrder ? [{ supplier_id: "SUP_T", owner_action_id: "OLD", emailed_at: opts.earlierOrder.emailed ? day("2026-09-25") : null }] : []),
             update: async ({ where, data }: { where: { purchasing_batch_id: string }; data: Record<string, unknown> }) => void updates.push({ id: where.purchasing_batch_id, ...data }),
         },
         user: { findMany: async () => [{ email: "owner@example.test" }, { email: "owner2@example.test" }] },
@@ -94,10 +108,40 @@ function build(opts: { mailFails?: boolean; pendingStocktakes?: number; twoKiosk
         }),
     };
     const svc = new PurchasingScanService(prisma as never, settings as never, mailer as never);
-    return { svc, batches, lines, ownerActions, updates, sent, mailer };
+    return { svc, batches, lines, ownerActions, updates, sent, mailer, closeOld, countPending };
 }
 
 describe("PurchasingScanService: drafted orders are emailed to the owner", () => {
+    it("an earlier order blocks a new one only if it was emailed; an unsent one is drafted again and the old entry closed", async () => {
+        const sentBefore = build({ earlierOrder: { emailed: true } });
+        expect(await sentBefore.svc.runWeeklyScan()).toMatchObject({ created: 1, skipped: 1 });
+        expect(sentBefore.closeOld).not.toHaveBeenCalled();
+
+        const neverSent = build({ earlierOrder: { emailed: false } });
+        expect(await neverSent.svc.runWeeklyScan()).toMatchObject({ created: 2, skipped: 0 });
+        expect(neverSent.closeOld).toHaveBeenCalledWith({ where: { owner_action_id: { in: ["OLD"] } }, data: { status: "RESOLVED" } });
+    });
+
+    it("tops a Castlebay order up to 8 cases, lowest stock first", async () => {
+        const { svc, lines } = build({ castlebay: true });
+        await svc.runWeeklyScan();
+        const cases = Object.fromEntries(lines.filter((l) => l.stock_item_id === "S2" || l.stock_item_id === "S5").map((l) => [l.stock_item_id, l.recommended_packs]));
+        expect(cases).toEqual({ S2: 5, S5: 3 });
+    });
+
+    it("only recent stocktakes waiting for review hold ordering back", async () => {
+        const { svc, countPending } = build();
+        await svc.runAfterStocktakeConfirmed();
+        expect(countPending.mock.calls[0]![0]).toMatchObject({ where: { stocktake_date: { gte: expect.any(Date) } } });
+    });
+
+    it("never orders 0 packs: an item with nothing to top up gets no line, and a supplier with only such items gets no email", async () => {
+        const { svc, lines, sent } = build({ nothingToTopUp: true });
+        expect(await svc.runWeeklyScan()).toMatchObject({ created: 1, emailed: 1 });
+        expect(lines.map((l) => l.stock_item_id)).not.toContain("S2");
+        expect(sent.map((m) => m.subject).join()).not.toContain("VSD");
+    });
+
     it("emails an Excel order sheet for a sheet supplier and a plain message for an email supplier, skips MANUAL and Food Waste items, and orders an item counted at zero", async () => {
         const { svc, batches, lines, ownerActions, sent, updates } = build();
         const result = await svc.runWeeklyScan();
@@ -113,7 +157,7 @@ describe("PurchasingScanService: drafted orders are emailed to the owner", () =>
         expect(lines.find((l) => l.stock_item_id === "S4")).toMatchObject({ recommended_packs: 10 });
 
         expect(sent).toHaveLength(2);
-        for (const m of sent) expect(m.to).toBe("owner@example.test, owner2@example.test"); // the owner, never the supplier
+        for (const m of sent) expect(m.to).toBe("sushimanagementsystem@gmail.com"); // the one order inbox, never the supplier
         const sheetMail = sent.find((m) => m.subject.includes("Tazaki"))!;
         expect(sheetMail.attachments).toHaveLength(1);
         const grid = XLSX.utils.sheet_to_json<unknown[]>(XLSX.read(sheetMail.attachments![0]!.content, { type: "buffer" }).Sheets["Order"]!, { header: 1 });

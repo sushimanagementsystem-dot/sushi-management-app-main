@@ -31,8 +31,9 @@ describe("buildOrderEmail", () => {
             "Loughrea",
             "2026-09-28",
         );
-        expect(mail.subject).toBe("Order to review: Some Supplier — Loughrea (2026-09-25)");
-        expect(mail.html).toContain("Send to: <b>sales@example.test</b>");
+        expect(mail.subject).toBe("Yo Sushi Loughrea Some Supplier Order");
+        expect(mail.html).toContain("Hello, please make below order for next delivery date");
+        expect(mail.html).not.toContain("sales@example.test");
         expect(mail.attachments).toHaveLength(1);
         expect(mail.attachments[0]!.filename).toBe("Order sheet - Some Supplier - Loughrea - 2026-09-25.xlsx");
         const wb = XLSX.read(mail.attachments[0]!.content, { type: "buffer" });
@@ -42,7 +43,7 @@ describe("buildOrderEmail", () => {
         expect(grid[2]).toEqual(["Q0230A-IE", "Springsnow Chicken Karaage 10x1kg", "10x1kg", 2, "20 kg", ""]);
     });
 
-    it("an email-message supplier gets the list in the body and no attachment; text is escaped; a missing supplier email is said out loud", async () => {
+    it("an email-message supplier gets the list in the body and no attachment; text is escaped; nothing but the one line and the list", async () => {
         const mail = await buildOrderEmail(
             { name: "VSD", contactEmail: null, orderOutputMethod: "EMAIL_ORDER", orderSheetTemplate: null },
             lines,
@@ -53,14 +54,14 @@ describe("buildOrderEmail", () => {
             "Oranmore",
             "2026-09-28",
         );
-        expect(mail.subject).toBe("Order to review: VSD — Oranmore (2026-09-25)");
+        expect(mail.subject).toBe("Yo Sushi Oranmore VSD Order");
         expect(mail.attachments).toEqual([]);
         expect(mail.html).toContain("RICE &lt;VINEGAR&gt;");
         expect(mail.html).not.toContain("<VINEGAR>");
-        expect(mail.html).toContain("No supplier email is saved");
+        expect(mail.html).not.toContain("supplier email");
     });
 
-    it("Tazaki's own real order sheet: quantity is filled in SELLING units (not cases) on the matched row, every other row/column/colour untouched, unmatched items called out in the email", async () => {
+    it("Tazaki's own real order sheet: quantity is filled in SELLING units (not cases) on the matched row, every other row/column/colour untouched, items not on the form are added as extra rows", async () => {
         const mail = await buildOrderEmail(
             { name: "Tazaki", contactEmail: "irelandsales@tazakifoods.com", orderOutputMethod: "ORDER_SHEET", orderSheetTemplate: "TAZAKI" },
             lines,
@@ -78,18 +79,18 @@ describe("buildOrderEmail", () => {
         expect(grid[0]).toEqual(["Tazaki Foods Order Sheet", "", "Tazaki Foods Order Email ", "", "irelandsales@tazakifoods.com", "", ""]);
         expect(grid[1]).toEqual(["Item Code", "Item Description", "Selling UoM", "Case UoM", "Price", "Quantity", "Subtotal"]);
 
-        // Chicken Karaage: recommendedQty (20, selling units) goes in, NOT recommendedPacks (2, cases) — real
+        // Chicken Karaage is sold by the case (Selling UoM = Case UoM), so 2 cases go in, not the 20 bags — real
         // template price (86) and every other column stay exactly as Tazaki supplied them, untouched.
         const karaage = findRow(grid, 0, "Q0230A-IE");
-        expect(karaage).toEqual(["Q0230A-IE", "Springsnow Chicken Karaage 10x1kg", "10x1kg", "10x1kg", 86, 20, 0]);
+        expect(karaage).toEqual(["Q0230A-IE", "Springsnow Chicken Karaage 10x1kg", "10x1kg", "10x1kg", 86, 2, 172]);
 
-        // RICE <VINEGAR> has no code/description that exists in Tazaki's real catalogue — never guessed onto a
-        // row, surfaced in the email instead so the owner adds it manually.
-        expect(mail.html).toContain("Could not be matched onto Tazaki");
-        expect(mail.html).toContain("RICE &lt;VINEGAR&gt;");
+        // Not in Tazaki's catalogue: added above the total instead of being left to type in by hand.
+        expect(findRow(grid, 1, "RICE <VINEGAR>")[5]).toBe(12);
+        expect(grid.some((r) => r[6] === 172)).toBe(true); // the total, already calculated
+        expect(mail.html).not.toContain("<ul>");
 
         // A row we never touched keeps its original blank quantity and real price untouched.
-        const untouched = findRow(grid, 0, "Q4400-IE");
+        const untouched = findRow(grid, 0, "Q4417-IE");
         expect(untouched[4]).toBe(35);
         expect(untouched[5]).toBe("");
     });
@@ -112,10 +113,10 @@ describe("buildOrderEmail", () => {
         expect(grid[0]).toEqual(["Product", "Product code", "Price per case", "QTY ordered", "€"]);
         const row = findRow(grid, 1, "CHICKD01");
         expect(row).toEqual(["Ajinomoto E001W Gyoza-Japanese Style CHICKEN& Vegetable Dumplings (10x600g)", "CHICKD01", 41.95, 3, 0]);
-        expect(mail.html).not.toContain("Could not be matched");
+        expect(mail.html).not.toContain("Not on the order sheet");
     });
 
-    it("Castlebay's own real order form: Name of Store / Delivery Week Beginning use the supplier-registered store name; quantity is cases; the per-kg Salmon row is never guessed", async () => {
+    it("Castlebay's own real order form: Name of Store / Delivery Week Beginning use the supplier-registered store name; quantity is cases; Salmon is filled in cases", async () => {
         const castlebayItems = new Map<string, OrderItemInfo>([
             ["S1", { name: "SALMON", countUnit: "BOX", supplierCode: "", supplierDescription: "Frz Salmon Fillets E Trim", caseUnit: "14-17kg", sellingUnit: "per kg", price: 320 }],
             ["S2", { name: "KRAFT BOWLS", countUnit: "Box", supplierCode: "", supplierDescription: "Kraft 750 ML bowls", caseUnit: "300", sellingUnit: "per case", price: 39.97 }],
@@ -134,7 +135,7 @@ describe("buildOrderEmail", () => {
             "SuperValu Loughrea",
             "2026-09-28",
         );
-        expect(mail.subject).toBe("Order to review: Castlebay — Loughrea (2026-09-25)");
+        expect(mail.subject).toBe("Yo Sushi Loughrea Castlebay Order");
         const wb = XLSX.read(mail.attachments[0]!.content, { type: "buffer" });
         const grid = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets["Order Sheet"]!, { header: 1, defval: "" }).map((r) => r.slice(0, 5));
         expect(grid[0]).toEqual(["CastleBay Trading Order Sheet", "", "", "", ""]);
@@ -145,11 +146,20 @@ describe("buildOrderEmail", () => {
         expect(weekRow![1]).toBe("2026-09-28");
 
         const bowls = findRow(grid, 0, "Kraft 750 ML bowls");
-        expect(bowls).toEqual(["Kraft 750 ML bowls", 300, "per case", 39.97, 2]);
+        expect(bowls).toEqual(["Kraft 750 ML bowls", 300, "per case", 39.965925, 2]);
 
-        // Salmon is billed per kg (variable weight) — never guessed in cases vs kg, surfaced for manual entry.
-        const salmon = findRow(grid, 0, "Frz Salmon Fillets E Trim");
-        expect(salmon[4]).toBe(""); // Quantity Required left blank
-        expect(mail.html).toContain("billed per kg");
+        expect(findRow(grid, 0, "Frz Salmon Fillets E Trim")[4]).toBe(4);
+        expect(grid[1]![0]).toBe("Week 40");
+    });
+});
+
+describe("order sheet name matching", () => {
+    it("matches Castlebay rows despite case and plural differences", async () => {
+        const items = new Map<string, OrderItemInfo>([["S1", { name: "CRISPY ONION SACHETS", countUnit: "Box", supplierCode: "", supplierDescription: "", caseUnit: "", sellingUnit: "", price: null }]]);
+        const mail = await buildOrderEmail({ name: "Castlebay", contactEmail: null, orderOutputMethod: "ORDER_SHEET", orderSheetTemplate: "CASTLEBAY" }, [{ stockItemId: "S1", recommendedPacks: 2, recommendedQty: 2, packSize: 1, flags: [] }], items, "2026-09-25", 7, "Loughrea", "Loughrea", "2026-09-28");
+        const wb = XLSX.read(mail.attachments[0]!.content, { type: "buffer" });
+        const grid = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets["Order Sheet"]!, { header: 1, defval: "" });
+        expect(findRow(grid, 0, "Crispy Onion Sachets")[4]).toBe(2);
+        expect(mail.html).not.toContain("Not on the order sheet");
     });
 });

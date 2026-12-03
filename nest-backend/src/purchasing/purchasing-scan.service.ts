@@ -23,6 +23,37 @@ type RecommendationLine = {
 
 type DiagnosticLine = { stockItemId: string; flags: string[] };
 
+/** Where the order emails go (the client's order inbox); the PURCHASING_ORDER_EMAIL setting overrides it. */
+export const DEFAULT_ORDER_EMAIL = "sushimanagementsystem@gmail.com";
+
+/** Castlebay delivers packaging (including rice and onion sachets) only in 8 cases or more. */
+const CASTLEBAY_MIN_CASES = 8;
+
+type TopUpCandidate = Omit<RecommendationLine, "recommendedPacks" | "recommendedQty" | "totalShortfall" | "flags"> & { fill: number; stale: boolean };
+
+/** Brings each kiosk's Castlebay packaging order up to the minimum, one order multiple at a time, lowest stock (relative to par) first. */
+function applyCastlebayMinimum(lines: RecommendationLine[], candidates: TopUpCandidate[]): void {
+    for (const kioskId of new Set(candidates.map((c) => c.kioskId))) {
+        const mine = candidates.filter((c) => c.kioskId === kioskId).sort((a, b) => a.fill - b.fill || a.stockItemId.localeCompare(b.stockItemId));
+        const ids = new Set(mine.map((c) => c.stockItemId));
+        const ordered = lines.filter((l) => l.kioskId === kioskId && ids.has(l.stockItemId));
+        let cases = ordered.reduce((sum, l) => sum + l.recommendedPacks, 0);
+        if (!ordered.length) continue; // nothing needed: no order, rather than inventing one
+        for (let i = 0; cases < CASTLEBAY_MIN_CASES; i++) {
+            const { fill: _fill, stale, ...c } = mine[i % mine.length]!;
+            let line = lines.find((l) => l.kioskId === kioskId && l.stockItemId === c.stockItemId);
+            if (!line) {
+                line = { ...c, totalShortfall: 0, recommendedPacks: 0, recommendedQty: 0, flags: stale ? ["STALE"] : [] };
+                lines.push(line);
+            }
+            if (!line.flags.includes("MIN_ORDER")) line.flags.push("MIN_ORDER");
+            line.recommendedPacks += c.orderMultiple;
+            line.recommendedQty = line.recommendedPacks * line.packSize;
+            cases += c.orderMultiple;
+        }
+    }
+}
+
 /**
  * Weekly stock purchasing recommendations — port of
  * backend/dashboard/Purchasing.js. Reads current stock levels (from
@@ -38,7 +69,7 @@ type DiagnosticLine = { stockItemId: string; flags: string[] };
  * for. The kiosk name is carried in the owner_action (kiosk_id) and in the
  * email subject/filename.
  *
- * The drafted order is EMAILED TO THE OWNER (never to the supplier) through the
+ * The drafted order is EMAILED TO THE OWNER'S ORDER INBOX (never to the supplier) through the
  * same SMTP the production email uses, so the owner only reviews and forwards:
  *  - ORDER_SHEET suppliers (Tazaki, Asia Market, Castlebay): an Excel order
  *    sheet attached, filled from the par levels — in that supplier's own
@@ -77,7 +108,9 @@ export class PurchasingScanService {
      * confirmation of the round is what fires it.
      */
     async runAfterStocktakeConfirmed(): Promise<{ ran: boolean; created?: number; skipped?: number; emailed?: number }> {
-        const waiting = await this.prisma.stocktakeHeader.count({ where: { reconciliation_status: "PENDING", completion_status: "COMPLETE", kiosk: { active: true } } });
+        // Only this round's stocktakes: an old one nobody ever reviewed must not block ordering forever.
+        const staleDays = (await this.settings.getNumber("STOCKTAKE_STALE_DAYS")) ?? 7;
+        const waiting = await this.prisma.stocktakeHeader.count({ where: { reconciliation_status: "PENDING", completion_status: "COMPLETE", kiosk: { active: true }, stocktake_date: { gte: addDays(startOfTodayUtc(), -staleDays) } } });
         if (waiting > 0) return { ran: false };
         const result = await this.runWeeklyScan();
         return { ran: true, ...result };
@@ -101,11 +134,15 @@ export class PurchasingScanService {
         const recentActionIds = new Set(recentActions.map((a) => a.owner_action_id));
         const recentBatches = await this.prisma.purchasingBatch.findMany({
             where: { owner_action_id: { in: [...recentActionIds] } },
-            select: { supplier_id: true, owner_action_id: true },
+            select: { supplier_id: true, owner_action_id: true, emailed_at: true },
         });
         // Keyed by supplier + kiosk (not supplier alone) — one kiosk's recent order for a supplier must not
         // block a different kiosk's order for that same supplier.
-        const recentKeys = new Set(recentBatches.map((b) => `${b.supplier_id || "__diagnostic__"}|${(b.owner_action_id && kioskIdByActionId.get(b.owner_action_id)) ?? ""}`));
+        const keyOf = (b: (typeof recentBatches)[number]) => `${b.supplier_id || "__diagnostic__"}|${(b.owner_action_id && kioskIdByActionId.get(b.owner_action_id)) ?? ""}`;
+        // A supplier order blocks a new one only once it was actually emailed: a failed or interrupted send is
+        // drafted again, and its old entry is closed so the inbox doesn't show the same order twice.
+        const recentKeys = new Set(recentBatches.filter((b) => !b.supplier_id || b.emailed_at).map(keyOf));
+        const unsent = recentBatches.filter((b) => b.supplier_id && !b.emailed_at);
 
         let created = 0;
         let skipped = 0;
@@ -134,6 +171,8 @@ export class PurchasingScanService {
                 // Only the exact text sent to the supplier (e.g. Castlebay's "Name of Store" cell) uses the
                 // override — the subject/filename, which the owner sees internally, always use our own name.
                 const supplierStoreName = kiosk?.supplier_store_name || kioskName;
+                const replaced = unsent.filter((b) => keyOf(b) === `${supplierId}|${kioskId}`).map((b) => b.owner_action_id!);
+                if (replaced.length) await this.prisma.ownerAction.updateMany({ where: { owner_action_id: { in: replaced } }, data: { status: "RESOLVED" } });
                 const batchId = await this.createPurchasingBatch(supplierId, supplier, kioskId, lines, false);
                 created++;
                 if (await this.emailOrder(batchId, supplier, kioskName, supplierStoreName, deliveryWeekStart, lines, itemInfo.get(supplierId) ?? new Map(), staleDays)) emailed++;
@@ -194,15 +233,12 @@ export class PurchasingScanService {
         });
     }
 
-    /** The owner's address(es): every active ADMIN user (the owners, as set on the Staff table).
-     * PURCHASING_ORDER_TEST_RECIPIENT, if set in .env, overrides this to a single test address instead — for
-     * trying out real purchasing runs without emailing every real admin (including the client). Only affects this
-     * one email; unset it (or remove the line from .env) to go back to the real admin list. */
+    /** Where order emails go: the one order inbox (PURCHASING_ORDER_EMAIL setting, else DEFAULT_ORDER_EMAIL).
+     * MAIL_TEST_RECIPIENT / PURCHASING_ORDER_TEST_RECIPIENT in .env override it with a test address. */
     async orderRecipients(): Promise<string> {
-        const testOverride = process.env.PURCHASING_ORDER_TEST_RECIPIENT;
+        const testOverride = process.env.MAIL_TEST_RECIPIENT || process.env.PURCHASING_ORDER_TEST_RECIPIENT; // record who the mail really went to
         if (testOverride) return testOverride;
-        const admins = await this.prisma.user.findMany({ where: { role: "ADMIN", active: true }, select: { email: true } });
-        return admins.map((a) => a.email).join(", ");
+        return (await this.settings.get("PURCHASING_ORDER_EMAIL"))?.trim() || DEFAULT_ORDER_EMAIL;
     }
 
     /** Supplier code / description / case unit for every ordered item, from that supplier's item map. */
@@ -246,7 +282,6 @@ export class PurchasingScanService {
     ): Promise<boolean> {
         try {
             const to = await this.orderRecipients();
-            if (!to) throw new Error("No owner email to send to: there is no active user with the Admin role on the Staff table.");
             const mail = await buildOrderEmail(
                 { name: supplier.name, contactEmail: supplier.contact_email, orderOutputMethod: supplier.order_output_method ?? "", orderSheetTemplate: supplier.order_sheet_template ?? null },
                 lines,
@@ -323,6 +358,7 @@ export class PurchasingScanService {
 
         const lines: RecommendationLine[] = [];
         const diagnosticLines: DiagnosticLine[] = [];
+        const topUps: TopUpCandidate[] = [];
 
         for (const item of stockItems) {
             const itemPars = parByItem.get(item.stock_item_id) ?? new Map<string, StockItemPar>();
@@ -350,6 +386,21 @@ export class PurchasingScanService {
                 const confirmedOn = balanceIds.map((id) => confirmedCounts.get(kioskId)?.get(id) ?? null).find((d) => d !== null) ?? null;
                 const trigger = computeItemTrigger(balanceIds, itemPars.get(kioskId) ?? null, movements, confirmedOn !== null);
                 if (trigger.flag === "AWAIT_STOCKTAKE") anyAwaitStocktake = true;
+                const { supplier, mapping } = supplierResult;
+                const target = Number(itemPars.get(kioskId)?.target_par ?? 0);
+                const isPackaging = supplier?.order_sheet_template === "CASTLEBAY" && supplier.order_output_method !== "MANUAL" && fixedOrderQtyOverride(mapping) === null;
+                if (isPackaging && trigger.currentStock !== null && target > 0) {
+                    const countedOn = stockCountDate(balanceIds, movements, confirmedOn);
+                    topUps.push({
+                        stockItemId: item.stock_item_id,
+                        supplierId: supplier!.supplier_id,
+                        kioskId,
+                        packSize: Number(mapping!.case_multiple) || 1,
+                        orderMultiple: Number(mapping!.order_multiple) || 1,
+                        fill: Math.max(0, trigger.currentStock) / target,
+                        stale: !countedOn || (today.getTime() - countedOn.getTime()) / 86400000 > staleDays,
+                    });
+                }
                 if (!trigger.triggered) continue;
                 const countDate = stockCountDate(balanceIds, movements, confirmedOn);
                 const daysSince = countDate ? Math.floor((today.getTime() - countDate.getTime()) / 86400000) : Infinity;
@@ -387,6 +438,9 @@ export class PurchasingScanService {
                     recommendedPacks = applyPackRounding(totalShortfall, packSize, orderMultiple);
                 }
 
+                // Stock exactly at a trigger point with nothing to top up rounds to 0 packs: not an order line.
+                if (recommendedPacks <= 0) continue;
+
                 lines.push({
                     stockItemId: item.stock_item_id,
                     supplierId: supplierResult.supplier.supplier_id,
@@ -400,6 +454,8 @@ export class PurchasingScanService {
                 });
             }
         }
+
+        applyCastlebayMinimum(lines, topUps);
 
         const supplierBatches: Record<string, RecommendationLine[]> = {};
         for (const line of lines) (supplierBatches[line.supplierId] ??= []).push(line);

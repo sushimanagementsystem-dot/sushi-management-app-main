@@ -20,11 +20,11 @@ const num = (n: number) => String(Math.round(n * 1000) / 1000);
 
 function note(flags: string[], staleDays: number): string {
     return flags
-        .map((f) => (f === "STALE" ? `stock count is more than ${staleDays} days old` : f === "FIXED_ORDER_QTY" ? "standing order: fixed boxes per kiosk" : f))
+        .map((f) => (f === "STALE" ? `stock count is more than ${staleDays} days old` : f === "FIXED_ORDER_QTY" ? "standing order: fixed boxes per kiosk" : f === "MIN_ORDER" ? "added to reach the supplier minimum" : f))
         .join("; ");
 }
 
-type Row = { code: string; item: string; packs: number; sellingQty: number; pack: string; qty: string; sellingUnit: string; price: number | null; note: string };
+type Row = { name: string; caseUom: string; sellUom: string; code: string; item: string; packs: number; sellingQty: number; pack: string; qty: string; sellingUnit: string; price: number | null; note: string };
 
 function rowsOf(lines: OrderLine[], items: Map<string, OrderItemInfo>, staleDays: number): Row[] {
     return lines
@@ -32,6 +32,9 @@ function rowsOf(lines: OrderLine[], items: Map<string, OrderItemInfo>, staleDays
             const info = items.get(l.stockItemId);
             const unit = info?.countUnit ?? "";
             return {
+                name: info?.name ?? "",
+                caseUom: info?.caseUnit ?? "",
+                sellUom: info?.sellingUnit ?? "",
                 code: info?.supplierCode ?? "",
                 item: info?.supplierDescription || info?.name || l.stockItemId,
                 packs: l.recommendedPacks,
@@ -66,41 +69,151 @@ async function loadTemplate(filename: string): Promise<ExcelJS.Workbook> {
     return wb;
 }
 
+/** Name matching key: ignores case, punctuation, extra spaces and a plural "s" ("CRISPY ONION SACHETS" = "Crispy onions sachets"). */
+const nameKey = (s: string) => s.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean).map((w) => w.replace(/(?<=[a-z]{2}[^s])s$/, "")).join(" ");
+
+function isoWeek(date: string): number {
+    const d = new Date(`${date}T00:00:00Z`);
+    d.setUTCDate(d.getUTCDate() + 4 - (d.getUTCDay() || 7)); // Thursday of that week
+    return Math.ceil(((d.getTime() - Date.UTC(d.getUTCFullYear(), 0, 1)) / 86400000 + 1) / 7);
+}
+
 const cellText = (row: ExcelJS.Row, col: number) => String(row.getCell(col).value ?? "").trim();
 
 /**
- * Tazaki's own order form (tazaki.xlsx) — their full standing price catalogue, used identically across every
- * kiosk of theirs, not just ours. We never regenerate this sheet from scratch (that drops their colours, merged
- * title cells and baked-in Item Code/Price columns) — we load their real file and only fill the Quantity cell on
- * each row we're ordering, matched by Item Code (falling back to an exact Item Description match for items we
- * have no code for). Quantity here is SELLING units (e.g. kg, packs), not cases — Price is clearly per selling
- * unit (checked against real prices: a case-price would be unrealistically cheap), and Subtotal = Price x
- * Quantity is a formula already baked into their sheet, so getting the unit wrong here silently wrecks every
- * subtotal. Anything we can't match to a row is never silently dropped — it's returned as "unmatched" so the
- * owner email can call it out for manual entry.
+ * Our stock items that carry no Tazaki code of their own, mapped to the code they are (each confirmed by price: e.g.
+ * the saved case price 27.00 = 12 x 2.25 per ramen kit). byCase: not on the template, but sold by the case.
+ */
+const TAZAKI_ALIASES = new Map(
+    (
+        [
+            ["CHILLI POWDER", "YK70260-IE"],
+            ["CHOPSTICKS", "YK23681-IE"],
+            ["CURRY", "R0091-IE", true],
+            ["Hata Bin Ramune -Soda Pop 200ml", "U2008-IE"],
+            ["Hata Bin Ramune - Soda Pop Strawberry Flavour 200ml", "U2002-IE"],
+            ["Hata Bin Ramune - Soda Pop Blueberry Flavour 200ml", "U2005-IE"],
+            ["KFC SAUCE", "C1100-IE"],
+            ["Koshi Yutaka Standard Rice 5kg", "YK70038-IE"],
+            ["Mishima Yukari - Seasoned Dry Perilla 20g", "J1343-IE"],
+            ["Mizkan Sushi Vinegar JS-47 18L", "E3298A-IE"],
+            ["Nori Seaweed", "K3502-IE"],
+            ["PRAWNS", "Q4403-IE"],
+            ["PUMPKIN", "R2101-IE"],
+            ["SESAME SEEDS, BLACK", "YK01575-IE"],
+            ["SESAME SEEDS, WHITE", "YK01573-IE"],
+            ["Soy Sauce", "C0278A-IE"],
+            ["Sriracha Chilli Sauce", "YK70413-IE"],
+            ["SUSHI EBI", "Q3518-IE"],
+            ["Sushi Ginger", "P3027A-IE"],
+            ["Takaokaya Powdered Seaweed Aonori Premium 100g", "K1450B-IE"],
+            ["WAKAME SEAWEED", "R3150-IE"],
+            ["Wasabi", "F2904-IE"],
+            ["YAKISOBA NOODLES", "YK70074-IE"],
+            ["UDON NOODLES", "YK70073-IE"],
+            ["Yutaka Miso Ramen Meal Kit 184g", "YK70012-IE"],
+            ["Yutaka Tan Tan Ramen Meal Kit 215g", "YK70014-IE"],
+            ["Yutaka Yaki Udon Meal Kit 376g", "YK70015-IE"],
+        ] as [string, string, boolean?][]
+    ).map(([name, code, byCase]) => [nameKey(name), { code, byCase: Boolean(byCase) }]),
+);
+
+/** Codes Tazaki replaced on their December 2026 form: our saved (old) code -> the code on the form. */
+const TAZAKI_NEW_CODES: Record<string, string> = {
+    "Q0231A-IE": "Q0234-IE", // Snowfox Chicken Katsu 5x2kg
+    "Q3518-IE": "Q0421-IE", // Sushi Prawn 3L 30pc
+    "YTK692-IE": "YK70692-IE", // Inari 40pc
+    "C1100-IE": "C1102-IE", // KFC Sauce, now 12x1L (was 6x1L)
+    "Q4400-IE": "Q4417-IE", // Tuna saku, now yellowfin
+};
+/** Bottles in one orderable unit, where the pack size changed: the quantity is worked out from the bottles needed. */
+const TAZAKI_UNITS_PER_PACK: Record<string, number> = { "C1102-IE": 12 };
+
+const sameText = (a: string, b: string) => a !== "" && a.toLowerCase() === b.toLowerCase();
+
+/**
+ * Tazaki's own order form (tazaki.xlsx). We load their real file and fill the Quantity cell on each row we're
+ * ordering, matched by Item Code, then Item Description, then TAZAKI_ALIASES. An item their form does not list is
+ * added as an extra row above the total, so every ordered product is on the sheet. Quantity is SELLING units (a whole
+ * case where the case is what they sell). Subtotals and the total are written with their values already calculated,
+ * so they show even where Excel does not recalculate (email preview, Protected View, phones).
  */
 async function buildTazakiSheet(rows: Row[]): Promise<{ buffer: Buffer; unmatched: string[] }> {
     const wb = await loadTemplate("tazaki.xlsx");
     const ws = wb.worksheets[0]!;
     const byCode = new Map<string, number>();
     const byDescription = new Map<string, number>();
+    let totalRow = 0;
     ws.eachRow((row, rowNumber) => {
         const code = cellText(row, 1);
-        const desc = cellText(row, 2).toLowerCase();
+        const desc = nameKey(cellText(row, 2));
         if (code) byCode.set(code, rowNumber);
         if (desc) byDescription.set(desc, rowNumber);
+        if (String(row.getCell(7).formula ?? "").startsWith("SUM(")) totalRow = rowNumber;
     });
 
-    const unmatched: string[] = [];
+    const quantities = new Map<number, number>();
+    const extras: { code: string; r: Row; qty: number }[] = [];
     for (const r of rows) {
-        const rowNumber = (r.code && byCode.get(r.code.trim())) || byDescription.get(r.item.trim().toLowerCase());
+        const alias = r.code ? undefined : TAZAKI_ALIASES.get(nameKey(r.name || r.item));
+        const saved = r.code.trim() || alias?.code || "";
+        const code = TAZAKI_NEW_CODES[saved] ?? saved;
+        const rowNumber = (code && byCode.get(code)) || byDescription.get(nameKey(r.item));
         if (!rowNumber) {
-            unmatched.push(r.item);
+            const byCase = alias?.byCase || sameText(r.sellUom, r.caseUom);
+            // An item with no selling unit saved carries its CASE price: bring it down to the unit being counted.
+            const price = !byCase && !r.sellUom && r.price !== null && r.packs ? Math.round((r.price / (r.sellingQty / r.packs)) * 10000) / 10000 : r.price;
+            extras.push({ code, r: { ...r, price }, qty: byCase ? r.packs : r.sellingQty });
             continue;
         }
-        ws.getRow(rowNumber).getCell(6).value = r.sellingQty; // Quantity column
+        const row = ws.getRow(rowNumber);
+        // Where their "Selling UoM" is the whole case (e.g. 10x1kg / 10x1kg), one selling unit IS one case.
+        const perPack = TAZAKI_UNITS_PER_PACK[code];
+        const qty = perPack ? Math.ceil(r.sellingQty / perPack) : sameText(cellText(row, 3), cellText(row, 4)) ? r.packs : r.sellingQty;
+        quantities.set(rowNumber, (quantities.get(rowNumber) ?? 0) + qty);
     }
-    return { buffer: Buffer.from(await wb.xlsx.writeBuffer()), unmatched };
+
+    const styleRow = ws.getRow(totalRow - 1);
+    const totalStyle = { ...ws.getRow(totalRow).getCell(7).style };
+    let total = 0;
+    const subtotal = (n: number, price: number, qty: number) => {
+        const result = Math.round(price * qty * 100) / 100;
+        total += result;
+        ws.getRow(n).getCell(7).value = { formula: `E${n}*F${n}`, result };
+    };
+    for (let n = 3; n < totalRow; n++) {
+        const row = ws.getRow(n);
+        const qty = quantities.get(n);
+        if (qty !== undefined) row.getCell(6).value = qty;
+        subtotal(n, Number(row.getCell(5).value) || 0, qty ?? 0);
+    }
+    const totalLabel = ws.getRow(totalRow).getCell(6).value;
+    const labelStyle = { ...ws.getRow(totalRow).getCell(6).style };
+    const barStyle = { ...ws.getRow(totalRow).getCell(1).style };
+    if (extras.length) {
+        ws.unMergeCells(`A${totalRow}:E${totalRow}`); // their blank total row is merged across A:E
+        ws.getRow(totalRow).getCell(6).value = null;
+    }
+    extras.forEach(({ code, r, qty }, i) => {
+        const n = totalRow + i;
+        const row = ws.getRow(n);
+        [code, r.item, r.sellUom, r.caseUom, r.price, qty].forEach((value, col) => {
+            row.getCell(col + 1).value = value;
+        });
+        for (let col = 1; col <= 7; col++) row.getCell(col).style = { ...styleRow.getCell(col).style };
+        subtotal(n, r.price ?? 0, qty);
+    });
+    const end = totalRow + extras.length;
+    const totalCell = ws.getRow(end).getCell(7);
+    totalCell.value = { formula: `SUM(G3:G${end - 1})`, result: Math.round(total * 100) / 100 };
+    totalCell.style = totalStyle;
+    if (extras.length) {
+        ws.getRow(end).getCell(6).value = totalLabel;
+        ws.getRow(end).getCell(6).style = labelStyle;
+        for (let col = 1; col <= 5; col++) ws.getRow(end).getCell(col).style = { ...barStyle };
+        ws.mergeCells(`A${end}:E${end}`); // the total bar moves down with the total
+    }
+    return { buffer: Buffer.from(await wb.xlsx.writeBuffer()), unmatched: [] };
 }
 
 /** Asia Market's own order template (asia-market.xlsx) — same reasoning as Tazaki, matched by Product code. Their
@@ -118,7 +231,7 @@ async function buildAsiaMarketSheet(rows: Row[]): Promise<{ buffer: Buffer; unma
     for (const r of rows) {
         const rowNumber = r.code && byCode.get(r.code.trim());
         if (!rowNumber) {
-            unmatched.push(r.item);
+            unmatched.push(`${r.item}: ${r.packs}`);
             continue;
         }
         ws.getRow(rowNumber).getCell(4).value = r.packs; // QTY ordered column, in cases
@@ -129,10 +242,8 @@ async function buildAsiaMarketSheet(rows: Row[]): Promise<{ buffer: Buffer; unma
 /**
  * Castlebay's own order form (castlebay.xlsx) — "Name of Store" and "Delivery Week Beginning" are filled per
  * kiosk/run by scanning for those exact labels (whichever row they land on) rather than a hardcoded cell address.
- * Items are matched by product name against column A; Quantity Required is cases, EXCEPT any row whose own
- * "Unit" column says "per kg" (Salmon — billed by variable actual weight, not a fixed case size): that quantity
- * is never guessed in cases-vs-kg, since getting it wrong risks a real under/over order — it's returned as
- * unmatched for manual entry instead.
+ * Items are matched by product name against column A; Quantity Required is cases (Salmon too: their own note sets
+ * its minimum in cases, and it is only billed per kg).
  */
 async function buildCastlebaySheet(kioskName: string, deliveryWeekStart: string, rows: Row[]): Promise<{ buffer: Buffer; unmatched: string[] }> {
     const wb = await loadTemplate("castlebay.xlsx");
@@ -142,24 +253,20 @@ async function buildCastlebaySheet(kioskName: string, deliveryWeekStart: string,
         const label = cellText(row, 1);
         if (!label) return;
         const lower = label.toLowerCase();
+        if (/^week \d+$/.test(lower)) row.getCell(1).value = `Week ${isoWeek(deliveryWeekStart)}`;
         if (lower === "name of store") row.getCell(2).value = kioskName;
         else if (lower === "delivery week beginning") row.getCell(2).value = deliveryWeekStart;
-        else if (lower !== "supplier product  name") byName.set(lower, rowNumber);
+        else if (lower !== "supplier product  name") byName.set(nameKey(label), rowNumber);
     });
 
     const unmatched: string[] = [];
     for (const r of rows) {
-        const rowNumber = byName.get(r.item.trim().toLowerCase());
+        const rowNumber = byName.get(nameKey(nameKey(r.item) === "salmon" ? "Frz Salmon Fillets E Trim" : r.item));
         if (!rowNumber) {
-            unmatched.push(r.item);
+            unmatched.push(`${r.item}: ${r.packs}`);
             continue;
         }
-        const row = ws.getRow(rowNumber);
-        if (cellText(row, 3).toLowerCase() === "per kg") {
-            unmatched.push(`${r.item} (billed per kg — enter quantity manually)`);
-            continue;
-        }
-        row.getCell(5).value = r.packs; // Quantity Required column, in cases
+        ws.getRow(rowNumber).getCell(5).value = r.packs; // Quantity Required column, in cases
     }
     return { buffer: Buffer.from(await wb.xlsx.writeBuffer()), unmatched };
 }
@@ -186,10 +293,9 @@ export async function buildOrderSheet(supplier: OrderSupplier, lines: OrderLine[
 }
 
 /**
- * The email that goes to the OWNER (never to the supplier): the drafted order to review and forward, one kiosk at a
- * time (the subject and filename both carry the kiosk name — multiple kiosks' stocktakes can land the same day,
- * so there'd otherwise be no way to tell whose order is whose). Sheet suppliers also get the Excel order sheet
- * attached, built in their own exact required layout; everyone else gets just the message listing what to order.
+ * The email that goes to the OWNER (never to the supplier), one kiosk at a time, to review and forward: one line of
+ * text (the client's own wording). Sheet suppliers get the filled order sheet attached; everyone else gets the items
+ * listed under that line. An item a supplier's form has no row for is named, so it is never silently dropped.
  */
 export async function buildOrderEmail(
     supplier: OrderSupplier,
@@ -201,30 +307,17 @@ export async function buildOrderEmail(
     supplierStoreName: string,
     deliveryWeekStart: string,
 ): Promise<OrderEmail> {
-    const rows = rowsOf(lines, items, staleDays);
-    const sheet = isOrderSheet(supplier.orderOutputMethod);
-    const table = `<table style="border-collapse:collapse;font-size:14px"><thead><tr>${["Code", "Item", "Order", "Pack", "Total", "Notes"]
-        .map((h) => `<th style="text-align:left;border-bottom:2px solid #ccc;padding:4px 10px">${h}</th>`)
-        .join("")}</tr></thead><tbody>${rows
-        .map((r) => `<tr>${[esc(r.code), esc(r.item), `<b>${r.packs}</b>`, esc(r.pack), esc(r.qty), esc(r.note)].map((c) => `<td style="border-bottom:1px solid #eee;padding:4px 10px">${c}</td>`).join("")}</tr>`)
-        .join("")}</tbody></table>`;
-    const sendTo = supplier.contactEmail ? `Send to: <b>${esc(supplier.contactEmail)}</b>` : "No supplier email is saved for this supplier yet (add one on the Supplier table).";
-
-    const orderSheet = sheet ? await buildOrderSheet(supplier, lines, items, staleDays, supplierStoreName, deliveryWeekStart) : null;
-    const unmatchedNote = orderSheet && orderSheet.unmatched.length
-        ? `<p style="color:#b45309"><b>Could not be matched onto ${esc(supplier.name)}'s order sheet — add manually:</b> ${orderSheet.unmatched.map(esc).join(", ")}</p>`
-        : "";
-
-    const html = `<div style="font-family:Arial,sans-serif;color:#222">
-<p>Order drafted for <b>${esc(supplier.name)}</b> — <b>${esc(kioskName)}</b> (${esc(date)}), from the latest stocktake and the par levels. Nothing has been sent to the supplier.</p>
-<p>${sendTo}</p>
-${sheet ? "<p>The order sheet is attached: review it, then send it on.</p>" : "<p>Review the list below, then send it on.</p>"}
-${unmatchedNote}
-${table}
-<p style="color:#666;font-size:12px">${rows.length} item(s). Set in Data Tables: Supplier, Supplier Items and Stock Item Par.</p>
-</div>`;
+    const orderSheet = isOrderSheet(supplier.orderOutputMethod) ? await buildOrderSheet(supplier, lines, items, staleDays, supplierStoreName, deliveryWeekStart) : null;
+    const list = orderSheet
+        ? ""
+        : `<ul>${rowsOf(lines, items, staleDays)
+              .map((r) => `<li>${esc(r.item)}: <b>${r.packs}</b></li>`)
+              .join("")}</ul>`;
+    const notOnSheet = orderSheet?.unmatched.length ? `<p>Not on the order sheet: ${orderSheet.unmatched.map(esc).join(", ")}</p>` : "";
+    const html = `<div style="font-family:Arial,sans-serif;color:#222"><p>Hello, please make below order for next delivery date</p>${list}${notOnSheet}</div>`;
     const attachments = orderSheet
         ? [{ filename: `Order sheet - ${supplier.name} - ${kioskName} - ${date}.xlsx`, content: orderSheet.buffer, contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }]
         : [];
-    return { subject: `Order to review: ${supplier.name} — ${kioskName} (${date})`, html, attachments };
+    const store = /^yo sushi/i.test(kioskName) ? kioskName : `Yo Sushi ${kioskName}`;
+    return { subject: `${store} ${supplier.name} Order`, html, attachments };
 }

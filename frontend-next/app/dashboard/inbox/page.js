@@ -71,6 +71,9 @@ const CATEGORY_META = {
     PURCHASING_RECOMMENDATION: { label: "Purchasing", Icon: ShoppingCart, action: "Review the purchasing recommendation" },
     OTHER: { label: "Other", Icon: CircleHelp, action: "Review this item" },
 };
+// Order line flags, in words.
+const FLAG_LABELS = { STALE: "Old stock count", MIN_ORDER: "Added for 8-case minimum", FIXED_ORDER_QTY: "Standing order" };
+
 function categoryMeta(category) {
     return CATEGORY_META[category] || { label: humanize(category), Icon: CircleHelp, action: "Review this item" };
 }
@@ -388,7 +391,7 @@ function InboxBody() {
 function DraftOrdersButton({ onDone }) {
     const [busy, setBusy] = useState(false);
     async function run() {
-        const ok = await confirmModal("Draft the supplier orders now? Each order is built from the latest confirmed stocktakes and the par levels, and emailed to you to review. Nothing is sent to a supplier.", "Draft orders");
+        const ok = await confirmModal("Draft the supplier orders now? Each order is built from the latest confirmed stocktakes and the par levels, and emailed to your order inbox to review. Nothing is sent to a supplier.", "Draft orders");
         if (!ok) return;
         setBusy(true);
         try {
@@ -396,7 +399,7 @@ function DraftOrdersButton({ onDone }) {
             if (!res?.ok) throw new Error(res?.error || "Could not draft the orders.");
             const failed = res.emailFailed ? ` ${res.emailFailed} could not be emailed: see the purchasing card for the reason.` : "";
             const skipped = res.skipped ? ` ${res.skipped} supplier(s) already had an open order from the last day.` : "";
-            await noticeModal(res.created ? `${res.emailed} order email(s) sent to you.${failed}${skipped}` : `Nothing to order right now.${skipped}`, "Orders drafted");
+            await noticeModal(res.created ? `${res.emailed} order email(s) sent.${failed}${skipped}` : `Nothing to order right now.${skipped}`, "Orders drafted");
             onDone();
         } catch (e) {
             await noticeModal(e.message || "Could not draft the orders.", "Orders");
@@ -770,7 +773,7 @@ function DetailModal({ ownerActionId, kiosks, stockItems, stocktakeStockItems, u
         <div className={MODAL_OVERLAY}>
             <div className={MODAL_BOX}>
                 <h3 className="mb-4 text-lg font-bold tracking-[-0.01em]">
-                    {row.category} — {row.kioskName || ""}
+                    {categoryMeta(row.category).label} — {row.kioskName || ""}
                     {getHelp(inboxHelpId(row.category)) && <HelpTip id={inboxHelpId(row.category)} />}
                 </h3>
 
@@ -2305,8 +2308,8 @@ function PurchasingRecommendationSection({ row, onChanged }) {
         <div>
             <p className="mb-2 text-muted">
                 {batch.supplier_id
-                    ? (row.purchasingSupplierName || batch.supplier_id) + " — " + batch.order_output_method + " — generated " + batch.generated_at
-                    : "Items missing par setup or a supplier mapping — generated " + batch.generated_at}
+                    ? (row.purchasingSupplierName || batch.supplier_id) + " — " + (batch.order_output_method === "ORDER_SHEET" ? "Order sheet" : "Email message") + " — generated " + formatDateTime(batch.generated_at)
+                    : "Items missing par setup or a supplier mapping — generated " + formatDateTime(batch.generated_at)}
             </p>
             {batch.supplier_id && (
                 <p className={"mb-2 " + (batch.emailed_at ? "text-muted" : "text-danger-ink")}>
@@ -2341,13 +2344,13 @@ function PurchasingRecommendationSection({ row, onChanged }) {
                                             ? line.recommended_packs + " pack(s) = " + line.recommended_qty + " " + line.unit
                                             : "—"}
                                     </td>
-                                    <td className={TD}>{(line.flagList || []).join(", ") || "—"}</td>
+                                    <td className={TD}>{(line.flagList || []).map((f) => FLAG_LABELS[f] || f).join(", ") || "—"}</td>
                                     <td className={TD}>
                                         <ul className="m-0 pl-[1.1rem]">
                                             {(line.kioskBreakdown || []).map((kb, j) => (
                                                 <li key={j} className={kb.triggered ? "font-semibold" : ""}>
-                                                    {kb.kioskName}: {kb.currentStock === null ? "no data" : "stock " + kb.currentStock}
-                                                    {kb.triggered ? " — short " + kb.shortfall : ""}
+                                                    {kb.kioskName}: {kb.currentStock === null ? "no data" : "stock " + Math.round(kb.currentStock * 1000) / 1000}
+                                                    {kb.triggered ? " — short " + Math.round(kb.shortfall * 1000) / 1000 : ""}
                                                     {kb.flag ? " (" + kb.flag + ")" : ""}
                                                 </li>
                                             ))}
