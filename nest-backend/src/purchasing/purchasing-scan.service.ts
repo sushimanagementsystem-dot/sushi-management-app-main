@@ -4,7 +4,7 @@ import { PrismaService } from "../prisma/prisma.service.js";
 import { SettingsService } from "../reference-data/settings.service.js";
 import { MailerService } from "../mailer/mailer.service.js";
 import { applyPackRounding, fixedOrderQtyOverride, computeItemTrigger, loadConfirmedCounts, stockCountDate } from "../common/purchasing-trigger.util.js";
-import { buildOrderEmail, type OrderItemInfo } from "./purchasing-order-email.js";
+import { buildOrderEmail, type KioskOrder, type OrderItemInfo } from "./purchasing-order-email.js";
 import { loadStocktakeItems } from "../common/stocktake-items.util.js";
 import { addDays, startOfTodayUtc, startOfWeekUtc, toDateStr } from "../common/date.util.js";
 import type { Kiosk, StockItem, StockItemPar, StockMovement, Supplier, SupplierItemMap } from "@prisma/client";
@@ -63,11 +63,9 @@ function applyCastlebayMinimum(lines: RecommendationLine[], candidates: TopUpCan
  * (+lines) per supplier-kiosk pair — surfaced in the Action Inbox under the
  * PURCHASING_RECOMMENDATION category (see ActionInboxService).
  *
- * One batch per kiosk, not one combined batch per supplier across every
- * kiosk: every kiosk's stocktake can complete the same day, and a single
- * merged order gave the owner no way to tell which kiosk any of it was
- * for. The kiosk name is carried in the owner_action (kiosk_id) and in the
- * email subject/filename.
+ * One batch per kiosk (the inbox shows which kiosk each order is for), but
+ * ONE EMAIL per supplier: it carries every kiosk's sheet (kiosk name in the
+ * filename) and names the kiosks with nothing to order.
  *
  * The drafted order is EMAILED TO THE OWNER'S ORDER INBOX (never to the supplier) through the
  * same SMTP the production email uses, so the owner only reviews and forwards:
@@ -161,23 +159,29 @@ export class PurchasingScanService {
                 linesByKiosk.get(line.kioskId)!.push(line);
             }
 
+            // One email per supplier covering every kiosk; the inbox keeps one entry (batch) per kiosk.
+            const orders: (KioskOrder & { batchId: string; lines: RecommendationLine[] })[] = [];
+            const alreadySent: string[] = [];
             for (const [kioskId, lines] of linesByKiosk) {
-                if (recentKeys.has(`${supplierId}|${kioskId}`)) {
-                    skipped++;
-                    continue;
-                }
                 const kiosk = kiosksById.get(kioskId);
                 const kioskName = kiosk?.name ?? kioskId;
-                // Only the exact text sent to the supplier (e.g. Castlebay's "Name of Store" cell) uses the
-                // override — the subject/filename, which the owner sees internally, always use our own name.
-                const supplierStoreName = kiosk?.supplier_store_name || kioskName;
+                if (recentKeys.has(`${supplierId}|${kioskId}`)) {
+                    skipped++;
+                    alreadySent.push(kioskName);
+                    continue;
+                }
                 const replaced = unsent.filter((b) => keyOf(b) === `${supplierId}|${kioskId}`).map((b) => b.owner_action_id!);
                 if (replaced.length) await this.prisma.ownerAction.updateMany({ where: { owner_action_id: { in: replaced } }, data: { status: "RESOLVED" } });
                 const batchId = await this.createPurchasingBatch(supplierId, supplier, kioskId, lines, false);
                 created++;
-                if (await this.emailOrder(batchId, supplier, kioskName, supplierStoreName, deliveryWeekStart, lines, itemInfo.get(supplierId) ?? new Map(), staleDays)) emailed++;
-                else emailFailed++;
+                // Only the exact text sent to the supplier (e.g. Castlebay's "Name of Store" cell) uses the override.
+                orders.push({ batchId, kioskName, supplierStoreName: kiosk?.supplier_store_name || kioskName, lines });
             }
+            if (!orders.length) continue;
+            orders.sort((a, b) => a.kioskName.localeCompare(b.kioskName));
+            const noOrder = kiosks.filter((k) => k.active && !linesByKiosk.has(k.kiosk_id)).map((k) => k.name).sort();
+            if (await this.emailOrder(supplier, orders, deliveryWeekStart, itemInfo.get(supplierId) ?? new Map(), staleDays, noOrder, alreadySent.sort())) emailed++;
+            else emailFailed++;
         }
 
         if (rec.diagnosticLines.length) {
@@ -269,36 +273,36 @@ export class PurchasingScanService {
         return out;
     }
 
-    /** Emails the drafted order to the owner and records the outcome on the batch. Never throws: a mail problem must not lose the batch. */
+    /** Emails one supplier's order (all kiosks) to the owner and records the outcome on each batch. Never throws: a mail problem must not lose the batches. */
     private async emailOrder(
-        batchId: string,
         supplier: Supplier,
-        kioskName: string,
-        supplierStoreName: string,
+        orders: (KioskOrder & { batchId: string })[],
         deliveryWeekStart: string,
-        lines: RecommendationLine[],
         items: Map<string, OrderItemInfo>,
         staleDays: number,
+        noOrderKiosks: string[],
+        alreadySentKiosks: string[],
     ): Promise<boolean> {
+        const where = { purchasing_batch_id: { in: orders.map((o) => o.batchId) } };
         try {
             const to = await this.orderRecipients();
             const mail = await buildOrderEmail(
                 { name: supplier.name, contactEmail: supplier.contact_email, orderOutputMethod: supplier.order_output_method ?? "", orderSheetTemplate: supplier.order_sheet_template ?? null },
-                lines,
+                orders,
                 items,
                 toDateStr(new Date()),
                 staleDays,
-                kioskName,
-                supplierStoreName,
                 deliveryWeekStart,
+                noOrderKiosks,
+                alreadySentKiosks,
             );
             await this.mailer.sendMail({ to, ...mail });
-            await this.prisma.purchasingBatch.update({ where: { purchasing_batch_id: batchId }, data: { emailed_at: new Date(), emailed_to: to, email_error: null } });
+            await this.prisma.purchasingBatch.updateMany({ where, data: { emailed_at: new Date(), emailed_to: to, email_error: null } });
             return true;
         } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
             this.logger.error(`Purchasing: could not email the ${supplier.name} order: ${message}`);
-            await this.prisma.purchasingBatch.update({ where: { purchasing_batch_id: batchId }, data: { email_error: message.slice(0, 500) } }).catch(() => undefined);
+            await this.prisma.purchasingBatch.updateMany({ where, data: { email_error: message.slice(0, 500) } }).catch(() => undefined);
             return false;
         }
     }

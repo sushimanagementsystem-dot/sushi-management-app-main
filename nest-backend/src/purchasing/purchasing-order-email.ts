@@ -292,32 +292,41 @@ export async function buildOrderSheet(supplier: OrderSupplier, lines: OrderLine[
     }
 }
 
+/** One kiosk's part of a supplier's order. */
+export type KioskOrder = { kioskName: string; supplierStoreName: string; lines: OrderLine[] };
+
 /**
- * The email that goes to the OWNER (never to the supplier), one kiosk at a time, to review and forward: one line of
- * text (the client's own wording). Sheet suppliers get the filled order sheet attached; everyone else gets the items
- * listed under that line. An item a supplier's form has no row for is named, so it is never silently dropped.
+ * The email that goes to the OWNER (never to the supplier) to review and forward: ONE per supplier covering every
+ * kiosk, with one line of text (the client's own wording). Sheet suppliers get a filled order sheet per kiosk
+ * attached; everyone else gets each kiosk's items listed under that line. Kiosks with nothing to order get no sheet
+ * and are named. An item a supplier's form has no row for is named too, so it is never silently dropped.
  */
 export async function buildOrderEmail(
     supplier: OrderSupplier,
-    lines: OrderLine[],
+    orders: KioskOrder[],
     items: Map<string, OrderItemInfo>,
     date: string,
     staleDays: number,
-    kioskName: string,
-    supplierStoreName: string,
     deliveryWeekStart: string,
+    noOrderKiosks: string[] = [],
+    alreadySentKiosks: string[] = [],
 ): Promise<OrderEmail> {
-    const orderSheet = isOrderSheet(supplier.orderOutputMethod) ? await buildOrderSheet(supplier, lines, items, staleDays, supplierStoreName, deliveryWeekStart) : null;
-    const list = orderSheet
-        ? ""
-        : `<ul>${rowsOf(lines, items, staleDays)
-              .map((r) => `<li>${esc(r.item)}: <b>${r.packs}</b></li>`)
-              .join("")}</ul>`;
-    const notOnSheet = orderSheet?.unmatched.length ? `<p>Not on the order sheet: ${orderSheet.unmatched.map(esc).join(", ")}</p>` : "";
-    const html = `<div style="font-family:Arial,sans-serif;color:#222"><p>Hello, please make below order for next delivery date</p>${list}${notOnSheet}</div>`;
-    const attachments = orderSheet
-        ? [{ filename: `Order sheet - ${supplier.name} - ${kioskName} - ${date}.xlsx`, content: orderSheet.buffer, contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }]
-        : [];
-    const store = /^yo sushi/i.test(kioskName) ? kioskName : `Yo Sushi ${kioskName}`;
-    return { subject: `${store} ${supplier.name} Order`, html, attachments };
+    const attachments: OrderEmail["attachments"] = [];
+    let body = "";
+    for (const order of orders) {
+        if (!isOrderSheet(supplier.orderOutputMethod)) {
+            const list = rowsOf(order.lines, items, staleDays)
+                .map((r) => `<li>${esc(r.item)}: <b>${r.packs}</b></li>`)
+                .join("");
+            body += `<p><b>${esc(order.kioskName)}</b></p><ul>${list}</ul>`;
+            continue;
+        }
+        const sheet = await buildOrderSheet(supplier, order.lines, items, staleDays, order.supplierStoreName, deliveryWeekStart);
+        attachments.push({ filename: `Order sheet - ${supplier.name} - ${order.kioskName} - ${date}.xlsx`, content: sheet.buffer, contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+        if (sheet.unmatched.length) body += `<p>Not on the ${esc(order.kioskName)} order sheet: ${sheet.unmatched.map(esc).join(", ")}</p>`;
+    }
+    if (noOrderKiosks.length) body += `<p>No order for: ${noOrderKiosks.map(esc).join(", ")}</p>`;
+    if (alreadySentKiosks.length) body += `<p>Already sent earlier, not repeated here: ${alreadySentKiosks.map(esc).join(", ")}</p>`;
+    const html = `<div style="font-family:Arial,sans-serif;color:#222"><p>Hello, please make below order for next delivery date</p>${body}</div>`;
+    return { subject: `Yo Sushi ${supplier.name} Order`, html, attachments };
 }

@@ -94,7 +94,7 @@ function build(opts: { mailFails?: boolean; pendingStocktakes?: number; twoKiosk
         ownerAction: { findMany: async () => (opts.earlierOrder ? [{ owner_action_id: "OLD", kiosk_id: "K01" }] : []), updateMany: closeOld },
         purchasingBatch: {
             findMany: async () => (opts.earlierOrder ? [{ supplier_id: "SUP_T", owner_action_id: "OLD", emailed_at: opts.earlierOrder.emailed ? day("2026-09-25") : null }] : []),
-            update: async ({ where, data }: { where: { purchasing_batch_id: string }; data: Record<string, unknown> }) => void updates.push({ id: where.purchasing_batch_id, ...data }),
+            updateMany: async ({ where, data }: { where: { purchasing_batch_id: { in: string[] } }; data: Record<string, unknown> }) => void updates.push(...where.purchasing_batch_id.in.map((id) => ({ id, ...data }))),
         },
         user: { findMany: async () => [{ email: "owner@example.test" }, { email: "owner2@example.test" }] },
         $transaction: async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx),
@@ -166,12 +166,12 @@ describe("PurchasingScanService: drafted orders are emailed to the owner", () =>
         expect(updates.filter((u) => u.emailed_at instanceof Date)).toHaveLength(2);
     });
 
-    it("drafts a separate batch and email per kiosk, not one combined order, when the same supplier triggers at more than one kiosk", async () => {
-        const { svc, batches, lines, ownerActions, sent } = build({ twoKiosks: true });
+    it("keeps a batch per kiosk but sends ONE email per supplier with a sheet per kiosk", async () => {
+        const { svc, batches, lines, ownerActions, sent, updates } = build({ twoKiosks: true });
         const result = await svc.runWeeklyScan();
 
         // Tazaki now triggers at both K01 and K02 (S1), plus K01-only S4; VSD is still just K01 (S2) — 3 batches.
-        expect(result).toMatchObject({ created: 3, emailed: 3, emailFailed: 0 });
+        expect(result).toMatchObject({ created: 3, emailed: 2, emailFailed: 0 });
 
         const tazakiActions = ownerActions.filter((a) => (a.title as string).includes("Tazaki"));
         expect(tazakiActions).toHaveLength(2);
@@ -184,8 +184,12 @@ describe("PurchasingScanService: drafted orders are emailed to the owner", () =>
         // K01's batch has both S1 and S4; K02's batch has only S1 — no par was set for S4 at K02.
         expect(tazakiBatchIds.map(itemsOf)).toEqual(expect.arrayContaining([["S1", "S4"], ["S1"]]));
 
-        const tazakiSubjects = sent.filter((m) => m.subject.includes("Tazaki")).map((m) => m.subject).sort();
-        expect(tazakiSubjects).toEqual([expect.stringContaining("Limerick"), expect.stringContaining("Oranmore")]);
+        const tazaki = sent.filter((m) => m.subject.includes("Tazaki"));
+        expect(tazaki.map((m) => m.subject)).toEqual(["Yo Sushi Tazaki Order"]);
+        expect(tazaki[0]!.attachments!.map((a) => a.filename.split(" - ")[2])).toEqual(["Limerick", "Oranmore"]);
+        // VSD only has an order at Limerick, so Oranmore is named as having none.
+        expect(sent.find((m) => m.subject.includes("VSD"))!.html).toContain("No order for: Oranmore");
+        expect(updates.filter((u) => u.emailed_at instanceof Date)).toHaveLength(3); // every kiosk's entry is marked sent
     });
 
     it("keeps the batch and records why when the email cannot be sent", async () => {

@@ -20,18 +20,16 @@ function findRow(grid: unknown[][], colIndex: number, needle: string): unknown[]
 }
 
 describe("buildOrderEmail", () => {
-    it("a generic sheet supplier gets the fallback Excel order sheet attached, kiosk name in subject/filename, sorted by item", async () => {
+    it("a generic sheet supplier gets the fallback Excel order sheet attached, kiosk name in the filename, sorted by item", async () => {
         const mail = await buildOrderEmail(
             { name: "Some Supplier", contactEmail: "sales@example.test", orderOutputMethod: "ORDER_SHEET", orderSheetTemplate: null },
-            lines,
+            [{ kioskName: "Loughrea", supplierStoreName: "Loughrea", lines: lines }],
             items,
             "2026-09-25",
             7,
-            "Loughrea",
-            "Loughrea",
             "2026-09-28",
         );
-        expect(mail.subject).toBe("Yo Sushi Loughrea Some Supplier Order");
+        expect(mail.subject).toBe("Yo Sushi Some Supplier Order");
         expect(mail.html).toContain("Hello, please make below order for next delivery date");
         expect(mail.html).not.toContain("sales@example.test");
         expect(mail.attachments).toHaveLength(1);
@@ -46,15 +44,13 @@ describe("buildOrderEmail", () => {
     it("an email-message supplier gets the list in the body and no attachment; text is escaped; nothing but the one line and the list", async () => {
         const mail = await buildOrderEmail(
             { name: "VSD", contactEmail: null, orderOutputMethod: "EMAIL_ORDER", orderSheetTemplate: null },
-            lines,
+            [{ kioskName: "Oranmore", supplierStoreName: "Oranmore", lines: lines }],
             items,
             "2026-09-25",
             7,
-            "Oranmore",
-            "Oranmore",
             "2026-09-28",
         );
-        expect(mail.subject).toBe("Yo Sushi Oranmore VSD Order");
+        expect(mail.subject).toBe("Yo Sushi VSD Order");
         expect(mail.attachments).toEqual([]);
         expect(mail.html).toContain("RICE &lt;VINEGAR&gt;");
         expect(mail.html).not.toContain("<VINEGAR>");
@@ -64,12 +60,10 @@ describe("buildOrderEmail", () => {
     it("Tazaki's own real order sheet: quantity is filled in SELLING units (not cases) on the matched row, every other row/column/colour untouched, items not on the form are added as extra rows", async () => {
         const mail = await buildOrderEmail(
             { name: "Tazaki", contactEmail: "irelandsales@tazakifoods.com", orderOutputMethod: "ORDER_SHEET", orderSheetTemplate: "TAZAKI" },
-            lines,
+            [{ kioskName: "Loughrea", supplierStoreName: "Loughrea", lines: lines }],
             items,
             "2026-09-25",
             7,
-            "Loughrea",
-            "Loughrea",
             "2026-09-28",
         );
         const wb = XLSX.read(mail.attachments[0]!.content, { type: "buffer" });
@@ -100,12 +94,10 @@ describe("buildOrderEmail", () => {
         const asiaLines: OrderLine[] = [{ stockItemId: "S1", recommendedPacks: 3, recommendedQty: 30, packSize: 10, flags: [] }];
         const mail = await buildOrderEmail(
             { name: "Asia Market", contactEmail: "mandyh@asiamarket.ie", orderOutputMethod: "ORDER_SHEET", orderSheetTemplate: "ASIA_MARKET" },
-            asiaLines,
+            [{ kioskName: "Oranmore", supplierStoreName: "Oranmore", lines: asiaLines }],
             asiaItems,
             "2026-09-25",
             7,
-            "Oranmore",
-            "Oranmore",
             "2026-09-28",
         );
         const wb = XLSX.read(mail.attachments[0]!.content, { type: "buffer" });
@@ -127,15 +119,13 @@ describe("buildOrderEmail", () => {
         ];
         const mail = await buildOrderEmail(
             { name: "Castlebay", contactEmail: null, orderOutputMethod: "ORDER_SHEET", orderSheetTemplate: "CASTLEBAY" },
-            castlebayLines,
+            [{ kioskName: "Loughrea", supplierStoreName: "SuperValu Loughrea", lines: castlebayLines }],
             castlebayItems,
             "2026-09-25",
             7,
-            "Loughrea",
-            "SuperValu Loughrea",
             "2026-09-28",
         );
-        expect(mail.subject).toBe("Yo Sushi Loughrea Castlebay Order");
+        expect(mail.subject).toBe("Yo Sushi Castlebay Order");
         const wb = XLSX.read(mail.attachments[0]!.content, { type: "buffer" });
         const grid = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets["Order Sheet"]!, { header: 1, defval: "" }).map((r) => r.slice(0, 5));
         expect(grid[0]).toEqual(["CastleBay Trading Order Sheet", "", "", "", ""]);
@@ -153,10 +143,28 @@ describe("buildOrderEmail", () => {
     });
 });
 
+describe("one email per supplier, all kiosks", () => {
+    const order = (kioskName: string, packs: number) => ({ kioskName, supplierStoreName: kioskName, lines: [{ stockItemId: "S1", recommendedPacks: packs, recommendedQty: packs, packSize: 1, flags: [] }] });
+
+    it("attaches one sheet per kiosk and names the kiosks with no order", async () => {
+        const mail = await buildOrderEmail({ name: "Tazaki", contactEmail: null, orderOutputMethod: "ORDER_SHEET", orderSheetTemplate: "TAZAKI" }, [order("Limerick", 1), order("Loughrea", 2)], items, "2026-09-25", 7, "2026-09-28", ["Oranmore"]);
+        expect(mail.subject).toBe("Yo Sushi Tazaki Order");
+        expect(mail.attachments.map((a) => a.filename)).toEqual(["Order sheet - Tazaki - Limerick - 2026-09-25.xlsx", "Order sheet - Tazaki - Loughrea - 2026-09-25.xlsx"]);
+        expect(mail.html).toContain("No order for: Oranmore");
+    });
+
+    it("a supplier without a sheet lists each kiosk's items under its own name", async () => {
+        const mail = await buildOrderEmail({ name: "Bunzl", contactEmail: null, orderOutputMethod: "EMAIL_ORDER", orderSheetTemplate: null }, [order("Limerick", 1), order("Loughrea", 2)], items, "2026-09-25", 7, "2026-09-28");
+        expect(mail.attachments).toEqual([]);
+        expect(mail.html).toMatch(/<b>Limerick<\/b>.*<b>1<\/b>.*<b>Loughrea<\/b>.*<b>2<\/b>/);
+        expect(mail.html).not.toContain("No order for");
+    });
+});
+
 describe("order sheet name matching", () => {
     it("matches Castlebay rows despite case and plural differences", async () => {
         const items = new Map<string, OrderItemInfo>([["S1", { name: "CRISPY ONION SACHETS", countUnit: "Box", supplierCode: "", supplierDescription: "", caseUnit: "", sellingUnit: "", price: null }]]);
-        const mail = await buildOrderEmail({ name: "Castlebay", contactEmail: null, orderOutputMethod: "ORDER_SHEET", orderSheetTemplate: "CASTLEBAY" }, [{ stockItemId: "S1", recommendedPacks: 2, recommendedQty: 2, packSize: 1, flags: [] }], items, "2026-09-25", 7, "Loughrea", "Loughrea", "2026-09-28");
+        const mail = await buildOrderEmail({ name: "Castlebay", contactEmail: null, orderOutputMethod: "ORDER_SHEET", orderSheetTemplate: "CASTLEBAY" }, [{ kioskName: "Loughrea", supplierStoreName: "Loughrea", lines: [{ stockItemId: "S1", recommendedPacks: 2, recommendedQty: 2, packSize: 1, flags: [] }] }], items, "2026-09-25", 7, "2026-09-28");
         const wb = XLSX.read(mail.attachments[0]!.content, { type: "buffer" });
         const grid = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets["Order Sheet"]!, { header: 1, defval: "" });
         expect(findRow(grid, 0, "Crispy Onion Sachets")[4]).toBe(2);
