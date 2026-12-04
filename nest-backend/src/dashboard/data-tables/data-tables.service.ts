@@ -64,7 +64,9 @@ export class DataTablesService {
      * sequential awaits were the actual cause of multi-second loads.
      */
     async bootstrapDataTable(tableName: string, includeInactive = false) {
-        const fields = orderFields(await this.getFieldSchema(tableName));
+        // A reference column configured without a label field would show "—" for every value (found live: the Kiosk column
+        // of an item's Par Levels), so it falls back to the referenced row's name.
+        const fields = orderFields(await this.getFieldSchema(tableName)).map((f) => (f.type === "reference" && !f.ref_label_field ? { ...f, ref_label_field: "name" } : f));
         if (!fields.length) throw new BadRequestException("Unknown or unconfigured table.");
 
         const refTables = [...new Set(fields.filter((f) => f.type === "reference" && f.ref_table).map((f) => f.ref_table!))];
