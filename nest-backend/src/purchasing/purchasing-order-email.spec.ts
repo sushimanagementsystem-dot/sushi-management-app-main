@@ -170,4 +170,13 @@ describe("order sheet name matching", () => {
         expect(findRow(grid, 0, "Crispy Onion Sachets")[4]).toBe(2);
         expect(mail.html).not.toContain("Not on the order sheet");
     });
+
+    it("Castlebay's sheet has a rice row: an item whose Castlebay description is the rice name is filled in cases", async () => {
+        const items = new Map<string, OrderItemInfo>([["S1", { name: "Koshi Yutaka Standard Rice 5kg", countUnit: "BOX", supplierCode: "", supplierDescription: "Rice Argentinian Sherpa 20kg", caseUnit: "", sellingUnit: "", price: 36.54 }]]);
+        const mail = await buildOrderEmail({ name: "Castlebay", contactEmail: null, orderOutputMethod: "ORDER_SHEET", orderSheetTemplate: "CASTLEBAY" }, [{ kioskName: "Loughrea", supplierStoreName: "Loughrea", lines: [{ stockItemId: "S1", recommendedPacks: 2, recommendedQty: 8, packSize: 4, flags: [] }] }], items, "2026-12-07", 7, "2026-12-07");
+        const wb = XLSX.read(mail.attachments[0]!.content, { type: "buffer" });
+        const grid = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets["Order Sheet"]!, { header: 1, defval: "" });
+        expect(findRow(grid, 0, "Rice Argentinian Sherpa 20kg")[4]).toBe(2);
+        expect(mail.html).not.toContain("Not on the");
+    });
 });

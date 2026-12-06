@@ -1,5 +1,4 @@
 import { Injectable, Logger } from "@nestjs/common";
-import { Cron, CronExpression } from "@nestjs/schedule";
 import { PrismaService } from "../prisma/prisma.service.js";
 import { SettingsService } from "../reference-data/settings.service.js";
 import { MailerService } from "../mailer/mailer.service.js";
@@ -55,13 +54,17 @@ function applyCastlebayMinimum(lines: RecommendationLine[], candidates: TopUpCan
 }
 
 /**
- * Weekly stock purchasing recommendations — port of
+ * Stock purchasing recommendations — port of
  * backend/dashboard/Purchasing.js. Reads current stock levels (from
  * stock_movement ledger balance, same as KpiService's Stock Usage View),
  * compares against each kiosk's stock_item_par, and groups triggered
  * shortfalls by supplier AND kiosk into one owner_action + purchasing_batch
  * (+lines) per supplier-kiosk pair — surfaced in the Action Inbox under the
  * PURCHASING_RECOMMENDATION category (see ActionInboxService).
+ *
+ * There is NO timer: orders are drafted and emailed only when the owner confirms the last stocktake of a round
+ * (runAfterStocktakeConfirmed) or presses "Draft orders" in the Action Inbox. A fixed weekly schedule used to
+ * send them at midnight whether or not the stocktakes were done.
  *
  * One batch per kiosk (the inbox shows which kiosk each order is for), but
  * ONE EMAIL per supplier: it carries every kiosk's sheet (kiosk name in the
@@ -90,11 +93,6 @@ export class PurchasingScanService {
         private readonly settings: SettingsService,
         private readonly mailer: MailerService,
     ) {}
-
-    @Cron(CronExpression.EVERY_WEEK)
-    async scheduledScan(): Promise<void> {
-        await this.runWeeklyScan();
-    }
 
     /** Skips suppliers with a still-open PURCHASING_RECOMMENDATION batch
      * created within PURCHASING_DUPLICATE_WINDOW_DAYS (spec 20.11). MANUAL
