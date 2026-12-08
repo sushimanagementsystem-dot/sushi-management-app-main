@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import * as XLSX from "xlsx";
-import { PurchasingScanService } from "./purchasing-scan.service.js";
+import { PurchasingScanService, applyCastlebayMinimum } from "./purchasing-scan.service.js";
 
 const day = (s: string) => new Date(`${s}T00:00:00Z`);
 
@@ -207,5 +207,59 @@ describe("PurchasingScanService: drafted orders are emailed to the owner", () =>
 
         const ready = build({ pendingStocktakes: 0 });
         expect(await ready.svc.runAfterStocktakeConfirmed()).toMatchObject({ ran: true, created: 2, emailed: 2 });
+    });
+});
+
+describe("applyCastlebayMinimum: top-up to 8 cases", () => {
+    const cand = (id: string, name: string, fill = 0.5, kioskId = "K01") => ({ stockItemId: id, name, supplierId: "SUP", kioskId, packSize: 1, orderMultiple: 1, fill, stale: false });
+    const line = (id: string, packs: number, kioskId = "K01") => ({ stockItemId: id, supplierId: "SUP", kioskId, totalShortfall: 1, packSize: 1, orderMultiple: 1, recommendedPacks: packs, recommendedQty: packs, flags: [] as string[] });
+    const packsOf = (lines: ReturnType<typeof line>[]) => Object.fromEntries(lines.map((l) => [l.stockItemId, l.recommendedPacks]));
+
+    const all = [
+        cand("RICE", "Rice Argentinian Sherpa 20kg"),
+        cand("CB", "Combo Box - Kraft base"),
+        cand("CL", "Combo Box - rPET Lid"),
+        cand("RB", "Roll Box - Kraft Base"),
+        cand("RL", "Roll Box - rPET Lid"),
+        cand("ONI", "Onigiri Packaging", 0),
+        cand("SH", "New Combined Sharer Box/Lid", 0),
+        cand("SA", "Crispy Onion Sachets", 0),
+        cand("MB", "Mini Snack Box - Kraft Base", 0),
+    ];
+
+    it("adds rice, then combo box, then roll box, and a base always comes with its lid", () => {
+        const lines = [line("MB", 1)];
+        applyCastlebayMinimum(lines, all);
+        const p = packsOf(lines);
+        expect(p.RICE).toBeGreaterThan(0);
+        expect(p.CB).toBe(p.CL);
+        expect(p.RB).toBe(p.RL);
+        expect(p.CB).toBeGreaterThan(0);
+        expect(p.MB).toBe(1); // not a priority item, untouched
+        expect(Object.values(p).reduce((a, b) => a + b, 0)).toBeGreaterThanOrEqual(8);
+    });
+
+    it("never adds onigiri, sharer or sachets beyond what was already ordered", () => {
+        const lines = [line("ONI", 1), line("SH", 1), line("SA", 2)];
+        applyCastlebayMinimum(lines, all);
+        const p = packsOf(lines);
+        expect(p.ONI).toBe(1);
+        expect(p.SH).toBe(1);
+        expect(p.SA).toBe(2);
+    });
+
+    it("with no rice/combo/roll available, a capped item is added at most once", () => {
+        const lines = [line("MB", 1)];
+        applyCastlebayMinimum(lines, [cand("MB", "Mini Snack Box - Kraft Base"), cand("ONI", "Onigiri Packaging", 0)]);
+        expect(packsOf(lines).ONI ?? 0).toBeLessThanOrEqual(1);
+    });
+
+    it("does nothing when nothing was ordered or the minimum is already met", () => {
+        const none: ReturnType<typeof line>[] = [];
+        applyCastlebayMinimum(none, all);
+        expect(none).toEqual([]);
+        const enough = [line("RICE", 8)];
+        applyCastlebayMinimum(enough, all);
+        expect(enough).toHaveLength(1);
     });
 });

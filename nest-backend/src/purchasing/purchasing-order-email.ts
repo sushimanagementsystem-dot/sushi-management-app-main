@@ -94,7 +94,6 @@ const TAZAKI_ALIASES = new Map(
             ["Hata Bin Ramune - Soda Pop Strawberry Flavour 200ml", "U2002-IE"],
             ["Hata Bin Ramune - Soda Pop Blueberry Flavour 200ml", "U2005-IE"],
             ["KFC SAUCE", "C1100-IE"],
-            ["Koshi Yutaka Standard Rice 5kg", "YK70038-IE"],
             ["Mishima Yukari - Seasoned Dry Perilla 20g", "J1343-IE"],
             ["Mizkan Sushi Vinegar JS-47 18L", "E3298A-IE"],
             ["Nori Seaweed", "K3502-IE"],

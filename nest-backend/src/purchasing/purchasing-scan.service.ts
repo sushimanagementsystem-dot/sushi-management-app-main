@@ -28,27 +28,79 @@ export const DEFAULT_ORDER_EMAIL = "sushimanagementsystem@gmail.com";
 /** Castlebay delivers packaging (including rice and onion sachets) only in 8 cases or more. */
 const CASTLEBAY_MIN_CASES = 8;
 
-type TopUpCandidate = Omit<RecommendationLine, "recommendedPacks" | "recommendedQty" | "totalShortfall" | "flags"> & { fill: number; stale: boolean };
+export type TopUpCandidate = Omit<RecommendationLine, "recommendedPacks" | "recommendedQty" | "totalShortfall" | "flags"> & { fill: number; stale: boolean; name: string };
 
-/** Brings each kiosk's Castlebay packaging order up to the minimum, one order multiple at a time, lowest stock (relative to par) first. */
-function applyCastlebayMinimum(lines: RecommendationLine[], candidates: TopUpCandidate[]): void {
+/** Top-up priority at Castlebay: rice, then combo boxes, then roll boxes; everything else only if none of those exist. */
+function topUpRank(name: string): number {
+    const n = name.toLowerCase();
+    if (/\brice\b/.test(n)) return 0;
+    if (/^combo box/.test(n)) return 1;
+    if (/^roll box/.test(n)) return 2;
+    return 3;
+}
+
+/** Onigiri packaging, sharer boxes and sachets are never doubled: topped up only if not already ordered, and by one case at most. */
+function isTopUpCapped(name: string): boolean {
+    return /onigiri|sharer|sachet/i.test(name);
+}
+
+/** A base and its lid share a key ("Combo Box - Kraft base" / "Combo Box - rPET Lid"; "Kraft 750 ML bowls" / "rPET lid 750 ML"). */
+function pairKey(name: string): string | null {
+    const n = name.toLowerCase();
+    if (!/\b(lid|base|bowls?)\b/.test(n)) return null;
+    const size = n.match(/\d+\s*ml/);
+    if (size) return size[0].replace(/\s+/g, "");
+    return n.includes(" - ") ? n.split(" - ")[0]!.trim() : null;
+}
+
+/**
+ * Brings each kiosk's Castlebay order up to the minimum (salmon, a fixed standing order, is not a candidate and does not count).
+ * Cases are added one order multiple at a time, cycling rice -> combo box -> roll box; a base always goes with its lid.
+ */
+export function applyCastlebayMinimum(lines: RecommendationLine[], candidates: TopUpCandidate[]): void {
     for (const kioskId of new Set(candidates.map((c) => c.kioskId))) {
         const mine = candidates.filter((c) => c.kioskId === kioskId).sort((a, b) => a.fill - b.fill || a.stockItemId.localeCompare(b.stockItemId));
         const ids = new Set(mine.map((c) => c.stockItemId));
         const ordered = lines.filter((l) => l.kioskId === kioskId && ids.has(l.stockItemId));
-        let cases = ordered.reduce((sum, l) => sum + l.recommendedPacks, 0);
         if (!ordered.length) continue; // nothing needed: no order, rather than inventing one
-        for (let i = 0; cases < CASTLEBAY_MIN_CASES; i++) {
-            const { fill: _fill, stale, ...c } = mine[i % mine.length]!;
-            let line = lines.find((l) => l.kioskId === kioskId && l.stockItemId === c.stockItemId);
-            if (!line) {
-                line = { ...c, totalShortfall: 0, recommendedPacks: 0, recommendedQty: 0, flags: stale ? ["STALE"] : [] };
-                lines.push(line);
+        let cases = ordered.reduce((sum, l) => sum + l.recommendedPacks, 0);
+        if (cases >= CASTLEBAY_MIN_CASES) continue;
+        const alreadyOrdered = new Set(ordered.map((l) => l.stockItemId));
+
+        // Groups of candidates added together: a lone item, or a base + its lid.
+        const used = new Set<string>();
+        const groups: TopUpCandidate[][] = [];
+        for (const c of mine) {
+            if (used.has(c.stockItemId)) continue;
+            used.add(c.stockItemId);
+            const key = pairKey(c.name);
+            const partners = key === null ? [] : mine.filter((o) => !used.has(o.stockItemId) && pairKey(o.name) === key && /lid/i.test(o.name) !== /lid/i.test(c.name));
+            const partner = partners[0];
+            if (partner) used.add(partner.stockItemId);
+            groups.push(partner ? [c, partner] : [c]);
+        }
+        const rankOf = (g: TopUpCandidate[]) => Math.min(...g.map((c) => topUpRank(c.name)));
+        const preferred = groups.filter((g) => rankOf(g) < 3);
+        const pool = (preferred.length ? preferred : groups).filter((g) => !g.some((c) => isTopUpCapped(c.name) && alreadyOrdered.has(c.stockItemId)));
+        pool.sort((a, b) => rankOf(a) - rankOf(b));
+
+        const done = new Set<TopUpCandidate[]>();
+        for (let i = 0, guard = 0; cases < CASTLEBAY_MIN_CASES && guard < 200; i++, guard++) {
+            const live = pool.filter((g) => !done.has(g));
+            if (!live.length) break;
+            const group = live[i % live.length]!;
+            for (const { fill: _fill, stale, name: _name, ...c } of group) {
+                let line = lines.find((l) => l.kioskId === kioskId && l.stockItemId === c.stockItemId);
+                if (!line) {
+                    line = { ...c, totalShortfall: 0, recommendedPacks: 0, recommendedQty: 0, flags: stale ? ["STALE"] : [] };
+                    lines.push(line);
+                }
+                if (!line.flags.includes("MIN_ORDER")) line.flags.push("MIN_ORDER");
+                line.recommendedPacks += c.orderMultiple;
+                line.recommendedQty = line.recommendedPacks * line.packSize;
+                cases += c.orderMultiple;
             }
-            if (!line.flags.includes("MIN_ORDER")) line.flags.push("MIN_ORDER");
-            line.recommendedPacks += c.orderMultiple;
-            line.recommendedQty = line.recommendedPacks * line.packSize;
-            cases += c.orderMultiple;
+            if (group.some((c) => isTopUpCapped(c.name))) done.add(group);
         }
     }
 }
@@ -399,6 +451,7 @@ export class PurchasingScanService {
                         kioskId,
                         packSize: Number(mapping!.case_multiple) || 1,
                         orderMultiple: Number(mapping!.order_multiple) || 1,
+                        name: mapping!.supplier_description || item.name,
                         fill: Math.max(0, trigger.currentStock) / target,
                         stale: !countedOn || (today.getTime() - countedOn.getTime()) / 86400000 > staleDays,
                     });
