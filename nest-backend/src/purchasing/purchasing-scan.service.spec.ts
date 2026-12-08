@@ -239,6 +239,19 @@ describe("applyCastlebayMinimum: top-up to 8 cases", () => {
         expect(Object.values(p).reduce((a, b) => a + b, 0)).toBeGreaterThanOrEqual(8);
     });
 
+    it("never adds Combo Box Plus (not an add-on product), but still counts it when it was genuinely triggered", () => {
+        const plus = [cand("PB", "Combo Box Plus - Kraft Base", 0.1), cand("PL", "Combo Box Plus - rPET Lid", 0.1)];
+        const lines = [line("MB", 1)];
+        applyCastlebayMinimum(lines, [...all, ...plus]);
+        const p = packsOf(lines);
+        expect(p.PB).toBeUndefined();
+        expect(p.PL).toBeUndefined();
+        expect(p.CB).toBeGreaterThan(0);
+        const triggered = [line("MB", 1), line("PB", 2), line("PL", 2)];
+        applyCastlebayMinimum(triggered, [...all, ...plus]);
+        expect(packsOf(triggered).PB).toBe(2 + 0); // untouched by the top-up
+    });
+
     it("never adds onigiri, sharer or sachets beyond what was already ordered", () => {
         const lines = [line("ONI", 1), line("SH", 1), line("SA", 2)];
         applyCastlebayMinimum(lines, all);

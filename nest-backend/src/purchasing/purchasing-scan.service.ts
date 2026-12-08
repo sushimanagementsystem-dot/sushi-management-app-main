@@ -44,6 +44,11 @@ function isTopUpCapped(name: string): boolean {
     return /onigiri|sharer|sachet/i.test(name);
 }
 
+/** Combo Box Plus is not an add-on product: it counts when it is genuinely triggered, but the top-up never adds it. */
+function isTopUpExcluded(name: string): boolean {
+    return /^combo box plus/i.test(name);
+}
+
 /** A base and its lid share a key ("Combo Box - Kraft base" / "Combo Box - rPET Lid"; "Kraft 750 ML bowls" / "rPET lid 750 ML"). */
 function pairKey(name: string): string | null {
     const n = name.toLowerCase();
@@ -71,7 +76,7 @@ export function applyCastlebayMinimum(lines: RecommendationLine[], candidates: T
         const used = new Set<string>();
         const groups: TopUpCandidate[][] = [];
         for (const c of mine) {
-            if (used.has(c.stockItemId)) continue;
+            if (used.has(c.stockItemId) || isTopUpExcluded(c.name)) continue;
             used.add(c.stockItemId);
             const key = pairKey(c.name);
             const partners = key === null ? [] : mine.filter((o) => !used.has(o.stockItemId) && pairKey(o.name) === key && /lid/i.test(o.name) !== /lid/i.test(c.name));
